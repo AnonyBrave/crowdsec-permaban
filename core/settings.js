@@ -21,8 +21,8 @@ export const DEFAULT_SETTINGS = {
   banReasonPrefix: 'permaban',
   historyRetentionDays: 90,
   notificationsEnabled: true,
-  notifyWebhookUrl: '',           // ntfy-style POST (topic URL) for auto-ban / candidate alerts
-  notifyFormat: 'text',           // text = plain body + Title header; json = {"title","message"}
+  notifyWebhookUrl: '',           // webhook POST for auto-ban / candidate alerts (ntfy topic, Discord webhook, Slack…)
+  notifyFormat: 'text',          // text = plain body + Title header; json = {"title","message"}; discord = {"content"} payloads, split to fit Discord's limit
 
   // Imported lists: every enabled row permanent-bans its IPs with **its own** duration settings, `banScenario`, and prefix, is refreshed on its
   // own `refreshMinutes` schedule, and drives unban for the IPs it issued. The removal window measures from the first successful refresh that found
@@ -137,6 +137,9 @@ export function seedFromEnv(settings, env = process.env, { firstRun = true, seed
   if (firstRun) {
     setStr('baseUrl', (env.PERMABAN_BASE_URL ?? '').trim());
     setStr('notifyWebhookUrl', (env.PERMABAN_WEBHOOK_URL ?? '').trim());
+    // `PERMABAN_WEBHOOK_FORMAT` picks the payload shape once, so a Discord compose file works from first launch.
+    const fmt = (env.PERMABAN_WEBHOOK_FORMAT ?? '').trim().toLowerCase();
+    if (fmt === 'text' || fmt === 'json' || fmt === 'discord') { settings.notifyFormat = fmt; applied.push('notifyFormat'); }
     const raw = (env.PERMABAN_POLL_SECONDS ?? '').trim();          // unset/empty env leaves the default 60 alone
     if (raw) {
       const poll = Math.max(5, Math.floor(Number(raw)));

@@ -30,7 +30,8 @@ Open **http://127.0.0.1:8780**. A scheduled task is the right way to start it at
 | `PERMABAN_DATA_DIR` | data folder (dev/test hook, and `/data` in the container) |
 | `PERMABAN_BASE_URL` | Web UI base URL — seeds **only** on the first run (no `settings.json` yet); a saved file wins |
 | `PERMABAN_USERNAME` / `PERMABAN_PASSWORD` | seed credentials while no encrypted side file exists; a Save in Settings writes them encrypted and takes over |
-| `PERMABAN_WEBHOOK_URL` | ntfy-style topic URL — first run only |
+| `PERMABAN_WEBHOOK_URL` | webhook URL (ntfy topic, Discord webhook, …) — first run only |
+| `PERMABAN_WEBHOOK_FORMAT` | `text` / `json` / `discord` payload shape — first run only |
 | `PERMABAN_POLL_SECONDS` | cycle interval (min 5) — first run only |
 | `PERMABAN_BLOCKLIST_URL`, `PERMABAN_BLOCKLIST_SCENARIO` (default `blocklist/permaban`), `PERMABAN_BLOCKLIST_ENABLED` (`1`/`0`), `PERMABAN_BLOCKLIST_REFRESH_MINUTES` (min 1), `PERMABAN_BLOCKLIST_UNBAN_MINUTES` (min 0 = unban the same cycle), `PERMABAN_BLOCKLIST_CAP_PER_CYCLE` (min 1) | imported list row: URL, scenario, switch, refresh interval in minutes, removal→unban grace, per-cycle ban+unban cap. These scalar env names seed **the first row** of the dedicated table on the first run; see *Imported lists* |
 | `PERMABAN_START_PAUSED` | start with the poll loop parked (tests use it; production never sets it) |
@@ -248,7 +249,7 @@ core/source.js  →  core/store.js  →  core/scoring.js  →  core/rules.js  �
 ## Tests
 
 ```powershell
-node --test tests/        # 94 offline tests — no real server, no network beyond localhost; every imported-list fixture uses an injectable per-URL fetcher
+node --test tests/        # 100 offline tests — no real server, no network beyond localhost; every imported-list fixture uses an injectable per-URL fetcher
 ```
 
 rules **11**, scoring **7** (candidate flags included), store **22** (read-only mode, scratch fallback, compaction,
@@ -265,8 +266,9 @@ an SSE `hello` frame, idle cycles, and reopening the store between launches), `/
 as stubs on the axis, the spike keeping small days visible, scenario labels prefix-free with `full` intact — and the
 **fresh-page test**: `/api/state` carries the last snapshot (`cycle`, null before any cycle), and a browser connecting
 between two polls gets that snapshot in its single `hello` frame, so loading a tab needs no "Refresh now" click. **sort** 6
-(numeric high-first first click, stable ties, string columns, filter), **notify** 6 (text/json bodies, `asciiHeader`, ntfy
-POST shape) and **ui** 8 — the static files are checked against the server: every id used by `app.js` exists in
+(numeric high-first first click, stable ties, string columns, filter), **notify** 12 (text/json bodies, `asciiHeader`, ntfy
+POST shape, plus Discord: `{content}` payload, the legacy `{title,message}` body rejected with HTTP 400, long alerts split
+under the 2000-character limit, line packing, URL detection, and chunked multi-line alerts) and **ui** 8 — the static files are checked against the server: every id used by `app.js` exists in
 `index.html`, every `data-key` grid column is a real snapshot field, every export link matches a route, `app.js`'s relative
 imports resolve to real served files (`sort.js`, `charts.js`) with the sparkline `viewBox` matching the module's constants;
 the chart module itself is executed here — `shortScenario` strips both `crowdsecurity/` and `crowdsecurity:` (near-misses
@@ -339,7 +341,7 @@ runs: the store opens the history read-only, the banner names the mode and `/hea
 
 Deploy: merge into `main` (or run the workflow), pull `:latest` on the host, set `image:` in `compose.yaml`, pick the volume
 (named volume = nothing to do; bind mount = chown for 568 once), fill in `PERMABAN_BASE_URL`, `PERMABAN_USERNAME`,
-`PERMABAN_PASSWORD` (+ `PERMABAN_WEBHOOK_URL` for ntfy pushes) — as env they seed settings on the first run only, and a Save
+`PERMABAN_PASSWORD` (+ `PERMABAN_WEBHOOK_URL` / `PERMABAN_WEBHOOK_FORMAT` for webhook pushes) — as env they seed settings on the first run only, and a Save
 in Settings writes them encrypted into the volume (`credentials.enc` + `key.bin`). Keep values out of any compose file you
 share or commit (`.env` with `${VAR}` references). Open `http://<host>:8780`: one instance per port — a second bind on 8780
 fails, by design. A redeploy picks up the new image: `docker compose pull && docker compose up -d` (or pull + redeploy in
@@ -395,8 +397,8 @@ Publishing hygiene:
 - Credentials never enter the repo or `settings.json`: they are entered in Settings (or seeded with
   `PERMABAN_USERNAME`/`PASSWORD`) and land encrypted in `credentials.enc` under a per-user `key.bin` on the volume.
   A compose file you share publicly must keep `PERMABAN_USERNAME` / `PERMABAN_PASSWORD` empty.
-- An ntfy topic URL **is** a secret — anyone who knows it can post to it. Keep `notifyWebhookUrl` in Settings only,
-  never in a committed `compose.yaml`.
+- A webhook URL **is** a secret — anyone who knows an ntfy topic can post to it, and a Discord webhook token lets
+  anyone post into your channel. Keep `notifyWebhookUrl` in Settings only, never in a committed `compose.yaml`.
 - Publishing through the workflow needs no registry token (the job uses `GITHUB_TOKEN` with `packages: write`). A manual
   push needs a GitHub PAT scoped to `read:packages` + `write:packages`, and each deploy host pulls with a `read:packages`
   PAT; on Docker Hub use an **Access Token** (Account Settings → Security) instead of the account password. Set the repository private if
@@ -412,9 +414,11 @@ Publishing hygiene:
 
 ## Notes & limits
 
-- No tray icon, no balloon notifications: every notification becomes an activity-log line **and** a ntfy-style webhook
-  POST when `notifyWebhookUrl` is set (`text` body + Title header, or `json`; gated by `notificationsEnabled`, failures
-  land as `NOTIFY FAILED …`). Run exactly one instance — port 8780 gives `EADDRINUSE` on a second bind; there is no
+- No tray icon, no balloon notifications: every notification becomes an activity-log line **and** a webhook
+  POST when `notifyWebhookUrl` is set (`text` body + Title header, `json`, or `discord` — the last one sends
+  `{"content": …}` payloads split to fit Discord's own limit and never pings `@everyone`; multi-line alerts are
+  chunked at 30 lines with a `(part/total)` header). Gated by `notificationsEnabled`, failures land as `NOTIFY FAILED …`.
+  Run exactly one instance — port 8780 gives `EADDRINUSE` on a second bind; there is no
   Run-key startup entry in this edition.
 - Credentials are entered once in Settings (or seeded with `PERMABAN_USERNAME`/`PASSWORD`) and live encrypted for
   **this** user/machine key pair (`key.bin`).

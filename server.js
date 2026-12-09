@@ -9,7 +9,7 @@ import { SettingsStore, resolveDataDirectory, scratchDataDirectory, seedFromEnv,
 import { EventStore } from './core/store.js';
 import { CrowdSecSource, SourceAuthException, SourceException } from './core/source.js';
 import { Pipeline } from './core/pipeline.js';
-import { postNotification } from './core/notify.js';
+import { postNotification, PROVIDER_IDS } from './core/notify.js';
 import { candidatesCsv, bannedCsv, eventsNdjson } from './core/export.js';
 // The dashboard geometry lives in public/charts.js (the UI's own module) — /api/inspect answers from it, so the
 // chart served to a browser is exactly the chart that can be verified over HTTP.
@@ -63,11 +63,16 @@ const pipeline = new Pipeline({
   log: (line) => addActivity(line, classify(line)),
 });
 // The web edition has no tray balloons: notifications are activity-log lines plus a webhook POST
-// (`notifyWebhookUrl`, ntfy-style, text or json body). A failing webhook is reported by the pipeline as `NOTIFY FAILED …`.
+// (`notifyWebhookUrl`). `notifyFormat` picks the payload shape — ntfy text/json, or `discord`, which sends
+// `{"content": …}` payloads split to fit Discord's own size limit. A failing webhook is reported by the pipeline
+// as `NOTIFY FAILED …`.
 pipeline.notifier = async (title, body) => {
   addActivity(`${title}: ${body}`, title.includes('failed') ? 'error' : 'ban');
   if (!settings.notifyWebhookUrl) return;
-  await postNotification(settings.notifyWebhookUrl, title, body, settings.notifyFormat);
+  const sent = await postNotification(settings.notifyWebhookUrl, title, body, settings.notifyFormat);
+  if (sent?.provider === 'discord' && sent.messages > 1) {
+    addActivity(`webhook: ${title} delivered as ${sent.messages} Discord message(s)`, 'info');
+  }
 };
 
 // ── live cycles → SSE clients
@@ -275,7 +280,7 @@ function normalizeSettings(body) {
   const s = JSON.parse(JSON.stringify(settings));
   for (const k of ['baseUrl', 'username', 'password', 'permanentDuration', 'banScenario', 'banReasonPrefix', 'notifyWebhookUrl'])
     if (typeof body[k] === 'string') s[k] = body[k];
-  if (body.notifyFormat === 'text' || body.notifyFormat === 'json') s.notifyFormat = body.notifyFormat;
+  if (PROVIDER_IDS.includes(body.notifyFormat)) s.notifyFormat = body.notifyFormat;
   if (Number.isFinite(body.pollIntervalSeconds)) s.pollIntervalSeconds = Math.max(5, Math.floor(body.pollIntervalSeconds));
   if (Number.isFinite(body.historyRetentionDays)) s.historyRetentionDays = Math.max(1, Math.floor(body.historyRetentionDays));
   if (typeof body.autoBanEnabled === 'boolean') s.autoBanEnabled = body.autoBanEnabled;

@@ -205,8 +205,9 @@
             <div class="phead"><h3>App behaviour</h3><p class="pdesc">Notification baseline, webhook, and the runtime notes of the web edition.</p></div>
             <div class="setbody grid2">
               <label class="switch"><input type="checkbox" id="fNotify" /> Show notifications (activity log + webhook)</label>
-              <label title="ntfy-style POST on every auto-ban / candidate alert. Leave empty for activity-log-only notifications.">Notification webhook URL<input id="fWebhook" placeholder="https://ntfy.sh/my-topic" /></label>
-              <label title="text = plain body with a Title header (ntfy style); json = {title, message}">Webhook body format<select id="fNotifyFmt"><option value="text">text</option><option value="json">JSON</option></select></label>
+              <label title="Webhook POST on every auto-ban / candidate alert. ntfy topic URL, Discord webhook, Slack… Leave empty for activity-log-only notifications.">Notification webhook URL<input id="fWebhook" placeholder="https://ntfy.sh/my-topic" /></label>
+              <label title="How the body is shaped: text/json = one ntfy-style alert; discord = {content} payloads, split to stay under 2000 characters per message.">Webhook payload format<select id="fNotifyFmt"><option value="text">text</option><option value="json">JSON</option><option value="discord">Discord</option></select></label>
+              <p class="hint muted" id="webhookHint"></p>
             </div>
             <p class="hint muted" title="The web edition has no tray and no Run-key startup: start it with node server.js. In a container, set the webhook at first launch via PERMABAN_WEBHOOK_URL.">The web edition has no tray and no Run-key startup: start it with <code>node server.js</code>.</p>
           </div>

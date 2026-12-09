@@ -519,7 +519,7 @@ function fillSettingsForm(s) {
   $('fEvW').value = s.scoring.eventWeight; $('fScW').value = s.scoring.scenarioWeight; $('fBanW').value = s.scoring.banWeight;
   $('fNotify').checked = s.notificationsEnabled !== false;
   $('fWebhook').value = s.notifyWebhookUrl ?? '';
-  $('fNotifyFmt').value = s.notifyFormat === 'json' ? 'json' : 'text';
+  $('fNotifyFmt').value = s.notifyFormat === 'discord' ? 'discord' : s.notifyFormat === 'json' ? 'json' : 'text';
   // Working rows for the dedicated Blocklists tab, painted from `/api/state` settings — canonical floors/URLs as saved.
   uiLists = (s.blocklists ?? []).map(cleanBlockRow);
   renderBlockRows();
@@ -535,7 +535,9 @@ function collectForm() {
     permanentDuration: $('fDur').value.trim() || settings.permanentDuration,
     banReasonPrefix: $('fPrefix').value.trim(), banScenario: $('fScenario').value.trim(),
     autoBanEnabled: $('fAutoBan').checked, notificationsEnabled: $('fNotify').checked,
-    notifyWebhookUrl: $('fWebhook').value.trim(), notifyFormat: $('fNotifyFmt').value === 'json' ? 'json' : 'text',
+    notifyWebhookUrl: $('fWebhook').value.trim(),
+    // `discord` sends {"content": …} payloads split under 2000 characters; text/json stay ntfy-shaped.
+    notifyFormat: ['json', 'discord'].includes($('fNotifyFmt').value) ? $('fNotifyFmt').value : 'text',
     blocklists: collectBlocklists(),   // dedicated tab rows as collected (canonical floors; URL-empty rows drop server-side too)
     safeCountries: $('fSafe').value.split(',').map((c) => c.trim()).filter(Boolean),
     scoring: {
@@ -559,8 +561,25 @@ function updateHints() {
 
   const ev = Number($('fEvW').value), sc = Number($('fScW').value), bn = Number($('fBanW').value);
   $('formulaPreview').textContent = `score = events × ${ev} + scenarios × ${sc} + bans × ${bn}`;
+
+  // Webhook shape preview: what the configured URL will actually receive, and a warning when the format and the
+  // host disagree (a Discord webhook with text/json bodies is exactly the HTTP 400 case).
+  $('webhookHint').textContent = webhookHint($('fWebhook').value.trim(), $('fNotifyFmt').value);
 }
-['fGate', 'fScoreGate', 'fEvW', 'fScW', 'fBanW'].forEach((id) => $(id).addEventListener('input', updateHints));
+['fGate', 'fScoreGate', 'fEvW', 'fScW', 'fBanW', 'fWebhook', 'fNotifyFmt'].forEach((id) => $(id).addEventListener('input', updateHints));
+
+function webhookHint(url, format) {
+  if (!url) return 'No webhook: alerts stay in the activity log only.';
+  const discordish = /discordapp\.com|discord\.com/.test(url);
+  const discordPath = /\/api\/webhooks\//.test(url);
+  if (format === 'discord') {
+    return discordPath
+      ? 'Discord payload {"content": …} — long alerts are split into messages under 2000 characters.'
+      : 'Format Discord but this URL has no /api/webhooks/ path: pick a real Discord webhook URL or switch format to text/json.';
+  }
+  if (discordish) return 'This looks like a Discord webhook: set the format to Discord, otherwise Discord rejects the body with HTTP 400.';
+  return `${format === 'json' ? 'JSON {"title","message"}' : 'plain text + Title header'} — one alert per notification.`;
+}
 
 $('addBlockListBtn').addEventListener('click', () => { addBlockList(); $('blockMsg').textContent = '+ Add list: fill the URL, set schedule/grace/cap, then Save lists.'; });
 

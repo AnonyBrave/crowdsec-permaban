@@ -5,6 +5,7 @@ import { evaluate, describeCandidate, Action } from './rules.js';
 import { SourceAuthException, SourceException } from './source.js';
 import { fetchBlocklist, parseBlocklist } from './blocklist.js';
 import { cleanBlockList } from './settings.js';
+import { NOTIFY_CHUNK_LINES } from './notify.js';
 
 const DASHBOARD_DAYS = 14;
 const DASHBOARD_TOP = 5;
@@ -188,6 +189,19 @@ export class Pipeline {
     }
   }
 
+  /// Multi-line alerts go out in provider-sized chunks instead of one unbounded body: Discord answers HTTP 400 over
+  /// 2000 characters, ntfy caps bodies too, and a big list import used to swallow all of its bans in one message.
+  /// The chunk header carries `(part/total)` only when the alert really is split.
+  async notifyChunked(title, lines, size = NOTIFY_CHUNK_LINES) {
+    const rows = Array.from(lines ?? []);
+    if (rows.length === 0) return;
+    if (rows.length <= size) { await this.notify(title, rows.join('\n')); return; }
+    const total = Math.ceil(rows.length / size);
+    for (let i = 0, part = 1; i < rows.length; i += size, part++) {
+      await this.notify(`${title} (${part}/${total})`, rows.slice(i, i + size).join('\n'));
+    }
+  }
+
   async pollOnce() {
     if (this.busy) return this.busy;         // manual refresh while a cycle runs → join it, never two at once
     this.busy = this.runCycle();
@@ -286,10 +300,10 @@ export class Pipeline {
       if (newlyNotified.length > 0) this.store.markNotified(newlyNotified.map((c) => c.ip));
 
       if (autoBanMessages.length > 0)
-        await this.notify('PermaBan — auto-ban issued', autoBanMessages.join('\n'));
+        await this.notifyChunked('PermaBan — auto-ban issued', autoBanMessages);
 
       if (failureMessages.length > 0)
-        await this.notify('PermaBan — auto-ban failed', failureMessages.join('\n'));
+        await this.notifyChunked('PermaBan — auto-ban failed', failureMessages);
 
       const suggestionsOnly = newlyNotified.filter((c) => !autoBannedNow.has(c.ip));
       if (suggestionsOnly.length > 0) {

@@ -7,7 +7,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { postNotification } from '../core/notify.js';
+import { postNotification, planMessages, detectProvider, NOTIFY_CHUNK_LINES } from '../core/notify.js';
 import { EventStore } from '../core/store.js';
 import { Pipeline } from '../core/pipeline.js';
 
@@ -84,6 +84,112 @@ test('Pipeline_NotificationsOffSkipsTheNotifier', async () => {
   q.notifier = (title, body) => got.push(`${title}: ${body}`);
   await q.notify('PermaBan — new candidate(s)', 'y');
   assert.deepEqual(got, ['PermaBan — new candidate(s): y']);   // gate on → the notifier runs
+});
+
+/// A receiver that answers like Discord: it rejects an unknown non-zero JSON key, a missing/empty `content`,
+/// and any request body over its 2000-byte budget — the exact HTTP 400 PermaBan used to send on every auto-ban alert.
+function mockDiscord() {
+  const hits = [];
+  const srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks);
+      hits.push({ url: req.url, bytes: raw.length, json: (() => { try { return JSON.parse(raw.toString('utf8')); } catch { return null; } })() });
+      let status = 204;                                   // Discord answers a successful webhook with 204 + empty body
+      const j = hits.at(-1).json;
+      if (j && (j.title || j.message)) status = 400;                       // unknown non-zero keys → rejected payload
+      if (j && 'content' in j && String(j.content ?? '').length === 0) status = 400;
+      if (j && typeof j.content === 'string' && JSON.stringify(j.content).length - 2 > 2000) status = 413;
+      // Discord measures the JSON string it parses, so `content` is what has to fit its limit.
+      if (j && typeof j.content === 'string' && JSON.stringify(j.content).length - 2 > 2000) status = 413;
+      res.writeHead(status, { 'content-type': 'application/json', connection: 'close' });
+      res.end(status === 204 ? '' : '{"code":400}');
+    });
+  });
+  return new Promise((resolve) => srv.listen(0, () => resolve({ close: () => { srv.close(); srv.closeAllConnections?.(); }, hits, url: (p) => `http://127.0.0.1:${srv.address().port}${p}` })));
+}
+
+test('PostNotification_DiscordFormatSendsContentPayload', async () => {
+  const w = await mockDiscord();
+  const sent = await postNotification(w.url('/ok'), 'PermaBan — auto-ban issued', '1.2.3.4 — recidivist (3 bans)', 'discord');
+
+  assert.equal(w.hits.length, 1);
+  assert.deepEqual(w.hits[0].json, {
+    content: 'PermaBan — auto-ban issued\n1.2.3.4 — recidivist (3 bans)',
+    allowed_mentions: { parse: [] },                       // a listed IP must never ping @everyone / @here
+  });
+  assert.equal(sent.provider, 'discord');
+  assert.equal(sent.messages, 1);
+
+  w.close();
+});
+
+test('PostNotification_DiscordRejectsTheLegacyTitleMessageBody', async () => {
+  const w = await mockDiscord();
+  // The old ntfy-shaped body is what Discord answered HTTP 400 for: proof the new format is the one that lands.
+  await assert.rejects(() => postNotification(w.url('/ok'), 'PermaBan — auto-ban issued', '1.2.3.4 — recidivist (3 bans)', 'json'), /HTTP 400/);
+  assert.deepEqual(w.hits[0].json, { title: 'PermaBan — auto-ban issued', message: '1.2.3.4 — recidivist (3 bans)' });
+
+  w.close();
+});
+
+test('PostNotification_DiscordSplitsLongAlertsUnderTwoThousandCharacters', async () => {
+  const w = await mockDiscord();
+  const lines = Array.from({ length: 600 }, (_, i) => `${(i % 250).toString()}.${1 + (i % 9)}.example — imported list ban (876000h)`);
+  const sent = await postNotification(w.url('/ok'), 'PermaBan — auto-ban issued', lines.join('\n'), 'discord');
+
+  assert.ok(sent.messages > 1);
+  for (const hit of w.hits) {
+    const content = hit.json.content;
+    assert.ok(typeof content === 'string' && content.length > 0);
+    // Discord measures the JSON string it parses, so `content` is what has to fit its limit.
+    assert.ok(JSON.stringify(content).length - 2 <= 2000, `content must fit the Discord limit (${JSON.stringify(content).length - 2})`);
+  }
+  const rejoined = w.hits.map((h) => h.json.content).join('\n').split('\n');
+  assert.equal(rejoined[0], 'PermaBan — auto-ban issued');           // the header opens the first part
+  assert.ok(rejoined.length >= lines.length);                     // every ban survives the split
+
+  w.close();
+});
+
+test('PlanMessages_PacksLinesInsteadOfFloodingOneMessagePerLine', () => {
+  const lines = Array.from({ length: 300 }, (_, i) => `${i}.2.3.4 — recidivist (3 bans) (876000h)`);
+  const parts = planMessages('PermaBan — auto-ban issued', lines, 2000);
+
+  assert.ok(parts.length < lines.length);                       // packed, not 300 messages
+  for (const p of parts) assert.ok(JSON.stringify(p).length - 2 <= 2000);
+  assert.equal(parts[0].startsWith('PermaBan — auto-ban issued\n'), true);   // the title opens the first part only
+
+  const over = planMessages('T', ['x'.repeat(5000)], 100);
+  assert.equal(over.length, 2);                                 // the title keeps its own message…
+  assert.ok(JSON.stringify(over[1]).length - 2 <= 100);         // …and the over-long line is cut to fit, never dropped
+});
+
+test('DetectProvider_SpotADiscordWebhookFromItsUrl', () => {
+  assert.equal(detectProvider('https://discord.com/api/webhooks/123/abc'), 'discord');
+  assert.equal(detectProvider('https://discordapp.com/api/webhooks/123/abc'), 'discord');
+  assert.equal(detectProvider('https://discord.com/permaban'), 'discord?');   // Discord host, not a webhook path
+  assert.equal(detectProvider('https://ntfy.sh/my-topic'), 'generic');
+});
+
+test('Pipeline_NotifyChunkedKeepsEveryBodyProviderSized', async () => {
+  const got = [];
+  const p = pipelineWith(settings(), () => {});
+  p.notifier = (title, body) => got.push({ title, body });
+
+  await p.notifyChunked('PermaBan — auto-ban issued', ['1.1.1.1 — a', '2.2.2.2 — b']);     // fits one alert
+  assert.deepEqual(got.map((g) => g.title), ['PermaBan — auto-ban issued']);
+
+  got.length = 0;
+  const many = Array.from({ length: NOTIFY_CHUNK_LINES * 2 + 3 }, (_, i) => `${i}.2.2.2.2 — recidivist (3 bans)`);
+  await p.notifyChunked('PermaBan — auto-ban issued', many);
+  assert.deepEqual(got.map((g) => g.title), ['PermaBan — auto-ban issued (1/3)', 'PermaBan — auto-ban issued (2/3)', 'PermaBan — auto-ban issued (3/3)']);
+  for (const g of got) assert.ok(g.body.split('\n').length <= NOTIFY_CHUNK_LINES);
+  assert.equal(got.reduce((n, g) => n + g.body.split('\n').length, 0), many.length);   // nothing lost
+
+  await p.notifyChunked('PermaBan — auto-ban failed', []);                          // empty alert → no notification
+  assert.equal(got.length, 3);
 });
 
 test('Pipeline_FailingNotifierBecomesAnActivityLineNotACycleCrash', async () => {

@@ -19,7 +19,8 @@ services:
       PERMABAN_BASE_URL: "https://crowdsecwebui.example.com"    # your Web UI, nginx Basic-auth front end
       PERMABAN_USERNAME: ""
       PERMABAN_PASSWORD: ""
-      PERMABAN_WEBHOOK_URL: ""          # ntfy-style topic URL for auto-ban / candidate pushes; empty = activity log only
+      PERMABAN_WEBHOOK_URL: ""          # ntfy topic or Discord webhook for auto-ban / candidate pushes; empty = activity log only
+      PERMABAN_WEBHOOK_FORMAT: "text"  # text | json | discord — use `discord` with a Discord webhook, otherwise HTTP 400
       PERMABAN_POLL_SECONDS: "60"
       PERMABAN_PORT: "8780"
       PERMABAN_HOST: "0.0.0.0"
