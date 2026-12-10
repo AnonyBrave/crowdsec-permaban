@@ -404,3 +404,22 @@ test('BlocklistsUnion_PresenceProtects_AndLongestGraceWinsTheGlobalWindow', asyn
 
   fs.rmSync(h.dir, { recursive: true, force: true });
 });
+
+test('BannedSnapshot_CapsDeliveredRows_ButReportsExactTotals', async () => {
+  // Ids must be unique: the store keys events by source:kind:id, so reusing one id collapses the listing into a single
+  // row. Timestamps are recent and distinct — `purgeOlderThan` drops rows outside the 90-day retention window (86400000
+  // ms per day), and the newest-first order also proves the truncation keeps the freshest rows. The callback takes
+  // `(_, i)`: this Node build hands Array.from's *first* argument as undefined, only the index arrives in second place.
+  const DAY = 86_400_000;
+  const stamp = (daysBack) => new Date(Date.now() - daysBack * DAY).toISOString();
+  const many = Array.from({ length: 2001 }, (_, i) => banDecision(1000 + i, `10.0.0.${i % 256}`, stamp(i % 90)));
+
+  const h = harness(many);
+  const r = await h.pipeline.runCycle();
+
+  assert.equal(r.bannedTotal, 2001);                 // exact count of active decisions, not the delivered page
+  assert.equal(r.uniqueBannedIps, 256);              // and the exact unique-IP count of that same full set
+  assert.equal(r.banned.length, 2000);               // one row short: the cap held
+  assert.equal(r.dashboard.bannedIps, 256);          // dashboard series measured over the full set too
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});

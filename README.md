@@ -224,8 +224,9 @@ to a full pull, and a failed page leaves the watermark untouched — history is 
 
 Decisions are **not** windowed: `since_ts` filters on creation time, while a ban row changes when it expires, so every
 active decision must be re-read (that listing stays small because CrowdSec's own lookback caps it). Two more guards keep
-one poll cheap: the Banned grid in a cycle snapshot is capped at its newest 2000 rows (`bannedTotal` carries the exact
-count, and `/export/banned.csv|.json` still reads the whole store), and imported-list bans never join the webhook alert.
+one poll cheap: the Banned grid in a cycle snapshot is capped at its newest 2000 rows (`bannedTotal` / `uniqueBannedIps`
+carry the exact counts of the whole set, and `/export/banned.csv|.json` still reads the whole store), and imported-list
+bans never join the webhook alert.
 
 ## Architecture
 
@@ -262,13 +263,13 @@ core/source.js  →  core/store.js  →  core/scoring.js  →  core/rules.js  �
 ## Tests
 
 ```powershell
-node --test tests/        # 105 offline tests — no real server, no network beyond localhost; every imported-list fixture uses an injectable per-URL fetcher
+node --test tests/        # 106 offline tests — no real server, no network beyond localhost; every imported-list fixture uses an injectable per-URL fetcher
 ```
 
 rules **11**, scoring **7** (candidate flags included), store **22** (read-only mode, scratch fallback, compaction,
 per-IP profile with raw JSON, garbage dates from the API normalized, alert and decision rows at the same id kept apart,
 the lifetime ban counter counting issuances only + surviving reloads, and imported-list overlay round-trips — per-URL source sets, global absence when all refreshing lists let go, presence in one row closes the window, unban completing ownership *and* the app-ban flag, every URL's `{url,stamp}` schedule restored on relaunch, all frozen under a read-only launch),
-pipeline **13** (baseline, no double ban, external unban, safe-list gate, master switch, read-only cycle, plus five blocklist flows: row scenario `blocklist/permaban` bans every public list IP & counts lifetime; URL/stamp schedule gating + immediate same-cycle unban by its live decision id; one URL's cap spreading its own big listing over cycles; never adopting an active ban somebody else issued; multi-list union presence and longest configured grace wins the global window — and a webhook-policy flow proving imported-list bans/unbans never reach the notifier while rule auto-bans still do), source **4** (paged reads with per-stream watermarks, the incremental `since_ts` alert poll that skips history it already holds, an unparsable stamp falling back to a full pull, ban/unban round-trips answering like the real Web UI), server **6** — the E2E spawns the real `server.js` on an ephemeral port (`PERMABAN_PORT=0`) with the poll
+pipeline **14** (baseline, no double ban, external unban, safe-list gate, master switch, read-only cycle, plus five blocklist flows: row scenario `blocklist/permaban` bans every public list IP & counts lifetime; URL/stamp schedule gating + immediate same-cycle unban by its live decision id; one URL's cap spreading its own big listing over cycles; never adopting an active ban somebody else issued; multi-list union presence and longest configured grace wins the global window — a webhook-policy flow proving imported-list bans/unbans never reach the notifier while rule auto-bans still do, and a snapshot-size flow where 2001 active decisions deliver only 2000 rows while `bannedTotal`/`uniqueBannedIps` keep the exact totals), source **4** (paged reads with per-stream watermarks, the incremental `since_ts` alert poll that skips history it already holds, an unparsable stamp falling back to a full pull, ban/unban round-trips answering like the real Web UI), server **6** — the E2E spawns the real `server.js` on an ephemeral port (`PERMABAN_PORT=0`) with the poll
 loop parked (`PERMABAN_START_PAUSED=1`, production never sets it) against a mock nginx-Basic Web UI and asserts what a
 browser sees: static HTML/CSS/JS bytes, SSE frames in order, one-click Ban/Unban round-trip, `/healthz` + profile +
 export routes; plus settings persistence with encrypted credentials (webhook fields included, **and canonical `blocklists` rows — URL/enabled/scenario/refresh/unban/cap — in the Settings round-trip and first-row env seeding including `PERMABAN_BLOCKLIST_SCENARIO`**),

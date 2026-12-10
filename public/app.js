@@ -330,7 +330,12 @@ function renderCycle(c) {
   grids.bannedGrid.rows = c.banned.map((b) => ({ ...b, _s: searchBanned(b) }));
   renderGrid('candidatesGrid');
   renderGrid('bannedGrid');
-  $('bannedBanner').textContent = `${c.banned.length} active ban decision(s); ${new Set(c.banned.map((b) => b.ip)).size} unique IP(s).`;
+  // Same reason as the card above: `banned` is only the newest page, so the banner quotes the exact totals from
+  // `bannedTotal` / `uniqueBannedIps` and says which slice of them this table actually shows.
+  const shown = c.banned.length;
+  const total = c.bannedTotal ?? shown;
+  $('bannedBanner').textContent = `${total} active ban decision(s); ${c.uniqueBannedIps ?? new Set(c.banned.map((b) => b.ip)).size} unique IP(s).`
+    + (total > shown ? ` — table shows the ${shown} most recent.` : '');
 
   renderActivity(lastActivity);
   const lat = $('lastAt'); if (lat && c.at) lat.textContent = fmtTs(c.at);   // sidebar footer: the cycle this page is showing.

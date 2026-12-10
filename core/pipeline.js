@@ -379,10 +379,13 @@ export class Pipeline {
     // truncation. A deployment that wants the whole list downloadable keeps it: `/export/banned.csv` answers from
     // `store.activeDecisions()`, not from this array.
     result.bannedTotal = bannedAll.length;
+    // Unique IPs of the *whole* ban set, not of the delivered page — the banner quotes it next to `bannedTotal`, and
+    // counting only `result.banned` would quietly understate a deployment with thousands of bans.
+    const bannedIps = new Set(bannedAll.map((b) => b.ip));
+    result.uniqueBannedIps = bannedIps.size;
     result.banned = bannedAll.slice(0, SNAPSHOT_BANNED_ROWS);
 
     // Dashboard: recidivism over the currently-banned IPs, plus the top series.
-    const bannedIps = new Set(bannedAll.map((b) => b.ip));
     result.dashboard = {
       bannedIps: bannedIps.size,
       recidivistBannedIps: [...bannedIps].filter((ip) => (byIp.get(ip)?.banCount ?? 0) >= 2).length,
