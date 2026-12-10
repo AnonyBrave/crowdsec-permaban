@@ -54,18 +54,20 @@ export class CrowdSecSource {
   // back to a full pull, and a failed page leaves the caller's watermark untouched — history is never advanced past data
   // we did not receive.
   // The returned watermarks let the caller skip work next poll; only `alerts` is used as one (see below).
-  async fetchEvents(since) {
+  // `progress(lines)` is an optional seam for a live first cycle: it reports every page fetched and both streams counted,
+  // so a browser watching SSE sees the download advance instead of waiting minutes for one silent snapshot.
+  async fetchEvents(since, progress) {
     // The stamp is the newest `created_at` already held, pushed back one day: the API compares with `>=`, so a stamp set
     // exactly at that row would skip any alert created in the same second on the next poll. The overlap costs a handful
     // of duplicate rows that `store.upsertEvents` dedups, and keeps the watermark honest.
     const parsed = Number.isFinite(Date.parse(since?.alerts ?? '')) ? Date.parse(since.alerts) : null;
     const alertStart = Number.isFinite(parsed) ? new Date(Math.max(0, parsed - 86_400_000)).toISOString() : null;
 
-    const alerts = await this.fetchPaged('/api/alerts', mapAlert, alertStart);
+    const alerts = await this.fetchPaged('/api/alerts', mapAlert, alertStart, progress);
     // The decision listing is deliberately **not** windowed: `since_ts` filters on creation time, so a stamp could hide
     // an old ban whose expiry just changed. Every active decision the UI reports must be seen, so this stream pays its
     // full page cost each cycle — and that cost stays small because CrowdSec's own lookback caps the listing.
-    const decisions = await this.fetchPaged('/api/decisions?include_expired=true', mapDecision);
+    const decisions = await this.fetchPaged('/api/decisions?include_expired=true', mapDecision, null, progress);
 
     const newestOf = (rows) => {
       let max = null;
@@ -75,7 +77,7 @@ export class CrowdSecSource {
     return { items: [...alerts, ...decisions], watermarks: { alerts: newestOf(alerts), decisions: newestOf(decisions) } };
   }
 
-  async fetchPaged(path, map, sinceTs) {
+  async fetchPaged(path, map, sinceTs, progress) {
     const results = [];
     for (let page = 1; page <= MAX_PAGES; page++) {
       const sep = path.includes('?') ? '&' : '?';
@@ -93,6 +95,9 @@ export class CrowdSecSource {
         const evt = map(item);
         if (evt) results.push(evt);
       }
+      // One line per page: the first cycle of a fresh deployment is ~130 requests, and a silent browser cannot tell
+      // that from a hang. `total_pages` comes straight from the API's own pagination block.
+      if (progress) progress(`Fetching ${path.split('?')[0]}: page ${page}/${totalPages}, ${results.length} row(s) so far.`);
       if (page >= totalPages) break;
     }
     return results;

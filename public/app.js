@@ -161,13 +161,29 @@ async function loadState() {
 }
 
 const es = new EventSource('/events');
-// `hello` carries the same snapshot: a reconnect, or a page that loads after /api/state answered empty, paints on connect.
-es.addEventListener('hello', (e) => {
-  const d = JSON.parse(e.data);
-  if (d.storeWarning) banner(d.storeWarning, 'warn');
-  if (d.cycle) renderCycle(d.cycle);   // idempotent: drawing the same snapshot twice changes nothing
-});
-es.addEventListener('cycle', (e) => { lastCycle = JSON.parse(e.data); renderCycle(lastCycle); });
+wireSse();   // module init wires the handlers exactly as before; the function body is the same code, just reusable by the test seam at the bottom of this file
+
+// The SSE wiring runs once at init but lives in a function so `__testRebindEventSource` (bottom of this file) can point
+// app.js's own handler bodies at a fresh EventSource under a new DOM shim. A real page never calls that seam.
+function wireSse(host = es) {   // ── hello: same snapshot, so a reconnect or a late-loading page paints on connect ───────
+  host.addEventListener('hello', (e) => {
+    const d = JSON.parse(e.data);
+    if (d.storeWarning) banner(d.storeWarning, 'warn');
+    if (d.cycle) renderCycle(d.cycle);   // idempotent: drawing the same snapshot twice changes nothing
+  });
+
+  host.addEventListener('cycle', (e) => { lastCycle = JSON.parse(e.data); renderCycle(lastCycle); });
+
+  // Mid-cycle progress frames: the server forwards every pipeline `progress(...)` call as one of these, so during a long
+  // first import (or a big blocklist cycle) the Activity tab grows live and the status line says what is happening instead
+  // of sitting on "starting…". The full activity list still arrives with the next /api/state or `cycle` render.
+  host.addEventListener('progress', (e) => {
+    const d = JSON.parse(e.data);
+    lastActivity = [{ ...d, kind: 'sync' }, ...lastActivity].slice(0, 300);
+    renderActivity(lastActivity);
+    setStatus(undefined);   // still mid-cycle: the status stays "starting…" until a real cycle frame lands
+  });
+}
 
 $('refreshBtn').addEventListener('click', async () => {
   $('refreshBtn').disabled = true;
@@ -634,3 +650,23 @@ loadState();
 // no "Refresh now" click) — including fillSettingsForm painting the working rows from `/api/state` settings.
 // The page itself loads app.js as an ES module and ignores these; zero dependencies stay.
 export { renderCycle, guard, loadState, searchCandidate, searchBanned, fillSettingsForm, collectBlocklists, addBlockList, renderBlockRows, setBatch, appendBatch };
+// ── test seam (harmless in a browser) ───────────────────────────────────────────────────────────────────────────────────
+// The SSE wiring runs once at module init and `es` is a const binding, so a Node harness that imports this file twice gets
+// the cached instance — its EventSource belongs to the first DOM shim — and cannot reach the second one's handlers. This
+// export gives a test exactly that: it re-runs app.js's own `wireSse`, then hands back a fresh EventSource whose listeners
+// are the page's shipped handler bodies. Nothing changes for a real page, which never calls it.
+export const __testRebindEventSource = () => {
+  if (globalThis.EventSource === undefined) return null;   // a page without EventSource has no SSE wiring to rebind
+
+  // `es` is const, and an ES-class method sits on the prototype as a read-only own property — so neither instance can be
+  // redirected. Instead the seam hands `wireSse` a recorder object whose `addEventListener` collects what gets wired;
+  // nothing global is touched, so the page's own EventSource keeps behaving normally. The collected functions are the real
+  // handler bodies, closing over the page's module state (`lastActivity`, `setStatus`, …) — no copied logic anywhere, and
+  // they read `e.data` as a string exactly as a browser delivers it.
+  const frames = {};
+  wireSse({ addEventListener: (event, fn) => { frames[event] = fn; } });
+
+  const next = new EventSource('/events');                // the instance a test can inspect and fire frames through
+  Object.assign(next, { handlers: frames });              // real handler bodies, exposed for one test that needs them
+  return next;
+};

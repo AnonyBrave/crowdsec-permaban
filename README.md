@@ -236,7 +236,10 @@ core/source.js  →  core/store.js  →  core/scoring.js  →  core/rules.js  �
 ```
 
 - `source.js` — Basic-auth paged fetch, ban/unban POSTs, typed auth/source exceptions; pluggable for other sources.
-- `store.js` — append-only log + overlay files; aggregates, daily counts, top series, auto-ban/notified/expired state,
+- `store.js` — append-only log + overlay files; aggregates (**one pass** over the rows — counters, distinct scenarios and the
+  most-recent-country tie-break in a single walk, since the deployment holds hundreds of thousands of rows and every cycle
+  reads them), daily counts and scenario totals served from an incrementally maintained day index (`addDayRows` on ingest,
+  one rebuild after retention) instead of a full scan, top series, auto-ban/notified/expired state,
   imported-list ownership (added timestamp, source URLs, first **global** absence once every refreshing row's claim is gone) and the per-URL `{url,last-sync}` stamps persisted as `blockLists`, the lifetime count of app-issued bans shown on the dashboard card; the open-with-fallback chain;
   read-only no-op semantics.
 - `scoring.js` — pure static scoring: per-IP profile with `eventCount`, `scenarioCount`, `banCount`, first/last seen,
@@ -247,7 +250,8 @@ core/source.js  →  core/store.js  →  core/scoring.js  →  core/rules.js  �
   offline. See *Imported lists* for the semantics.
 - `pipeline.js` — fetch → upsert → retention → liveness sync → imported-list refresh (when due) → score → rules →
   auto-ban + list bans → notify → reconcile → snapshot, one cycle at a time (joins an in-flight cycle like a semaphore),
-  30 s backoff on source failure; emits each snapshot to SSE clients via `onCycle`.
+  30 s backoff on source failure; emits each snapshot to SSE clients via `onCycle`. A long cycle is never silent: `progress(line)`
+  feeds both the activity log and `onProgress` with one line per fetched page, per rule auto-ban and the closing duration.
 - `format.js` — en-US grouped numbers (`n0`), reason strings, duration text.
 - `public/charts.js` — the dashboard geometry as pure functions: √-scaled bar heights (`∝ √events`, normalized to the series
   max, so big days stay distinguishable), minimum visible stub per event-day, muted zero-day stubs, number positions above
@@ -258,20 +262,21 @@ core/source.js  →  core/store.js  →  core/scoring.js  →  core/rules.js  �
   console while cards, the other charts and both grids keep rendering. Geometry comes from what the file imports plus the
   module's own `viewBox` — using a name it never imports throws `ReferenceError` mid-render and everything after the throw
   silently stops (a blank dashboard). It exports `renderCycle`, `guard`, `loadState`, `searchCandidate`, `searchBanned` for the offline
-  tests; the page ignores them. It exports `fillSettingsForm`, `collectBlocklists`, `addBlockList` and `renderBlockRows` for grid/UI coverage of canonical dedicated-tab rows, scenario default, add/remove behavior.
+  tests; the page ignores them. It exports `fillSettingsForm`, `collectBlocklists`, `addBlockList` and `renderBlockRows` for grid/UI coverage of canonical dedicated-tab rows, scenario default, add/remove behavior. Its SSE wiring lives in `wireSse(host = es)` so a Node harness can point the page's own handler bodies at a fresh EventSource (`__testRebindEventSource`) — a real page never calls that seam; it only lets the offline test prove a `progress` frame paints the activity log live.
 
 ## Tests
 
 ```powershell
-node --test tests/        # 106 offline tests — no real server, no network beyond localhost; every imported-list fixture uses an injectable per-URL fetcher
+node --test tests/        # 108 offline tests — no real server, no network beyond localhost; every imported-list fixture uses an injectable per-URL fetcher
 ```
 
 rules **11**, scoring **7** (candidate flags included), store **22** (read-only mode, scratch fallback, compaction,
 per-IP profile with raw JSON, garbage dates from the API normalized, alert and decision rows at the same id kept apart,
 the lifetime ban counter counting issuances only + surviving reloads, and imported-list overlay round-trips — per-URL source sets, global absence when all refreshing lists let go, presence in one row closes the window, unban completing ownership *and* the app-ban flag, every URL's `{url,stamp}` schedule restored on relaunch, all frozen under a read-only launch),
-pipeline **14** (baseline, no double ban, external unban, safe-list gate, master switch, read-only cycle, plus five blocklist flows: row scenario `blocklist/permaban` bans every public list IP & counts lifetime; URL/stamp schedule gating + immediate same-cycle unban by its live decision id; one URL's cap spreading its own big listing over cycles; never adopting an active ban somebody else issued; multi-list union presence and longest configured grace wins the global window — a webhook-policy flow proving imported-list bans/unbans never reach the notifier while rule auto-bans still do, and a snapshot-size flow where 2001 active decisions deliver only 2000 rows while `bannedTotal`/`uniqueBannedIps` keep the exact totals), source **4** (paged reads with per-stream watermarks, the incremental `since_ts` alert poll that skips history it already holds, an unparsable stamp falling back to a full pull, ban/unban round-trips answering like the real Web UI), server **6** — the E2E spawns the real `server.js` on an ephemeral port (`PERMABAN_PORT=0`) with the poll
+pipeline **15** (baseline, no double ban, external unban, safe-list gate, master switch, read-only cycle, plus five blocklist flows: row scenario `blocklist/permaban` bans every public list IP & counts lifetime; URL/stamp schedule gating + immediate same-cycle unban by its live decision id; one URL's cap spreading its own big listing over cycles; never adopting an active ban somebody else issued; multi-list union presence and longest configured grace wins the global window — a webhook-policy flow proving imported-list bans/unbans never reach the notifier while rule auto-bans still do, a snapshot-size flow where 2001 active decisions deliver only 2000 rows while `bannedTotal`/`uniqueBannedIps` keep the exact totals, and a progress-line flow where each fetched page, each rule auto-ban and the closing cycle duration reach both `onProgress` and the activity log), source **4** (paged reads with per-stream watermarks — including one visible "Fetching /api/alerts: page n/N, k row(s) so far" line per page —, the incremental `since_ts` alert poll that skips history it already holds, an unparsable stamp falling back to a full pull, ban/unban round-trips answering like the real Web UI), server **6** — the E2E spawns the real `server.js` on an ephemeral port (`PERMABAN_PORT=0`) with the poll
 loop parked (`PERMABAN_START_PAUSED=1`, production never sets it) against a mock nginx-Basic Web UI and asserts what a
-browser sees: static HTML/CSS/JS bytes, SSE frames in order, one-click Ban/Unban round-trip, `/healthz` + profile +
+browser sees: static HTML/CSS/JS bytes, SSE frames in order — the cycle's `progress` frames included, one per fetched page
+plus the rule auto-ban and the closing duration, each carrying its own timestamp —, one-click Ban/Unban round-trip, `/healthz` + profile +
 export routes; plus settings persistence with encrypted credentials (webhook fields included, **and canonical `blocklists` rows — URL/enabled/scenario/refresh/unban/cap — in the Settings round-trip and first-row env seeding including `PERMABAN_BLOCKLIST_SCENARIO`**),
 env-seeding on first run —
 including that an **empty** env var leaves the default alone (`PERMABAN_POLL_SECONDS: ''` must not invent a 5 s cycle),

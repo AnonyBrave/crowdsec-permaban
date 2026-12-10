@@ -40,7 +40,10 @@ test('SourceFetchEvents_PagesEveryListing_AndReportsWatermarks', async () => {
   const decisions = Array.from({ length: 30 }, (_, i) => decision(100 + i, `2026-11-0${1 + (i % 5)}T1${i % 9}:00:00.000Z`));
   const m = await mockUi({ alerts, decisions });
 
-  const pulled = await m.source.fetchEvents();
+  // The progress seam is what lets a browser watch a ~130-page first import advance: one line per fetched page, naming
+  // the stream, the page number out of the API's own `total_pages`, and the running row count.
+  const lines = [];
+  const pulled = await m.source.fetchEvents(undefined, (l) => lines.push(l));
   assert.equal(pulled.items.length, alerts.length + decisions.length);   // every row mapped, both streams merged
   assert.deepEqual(Object.keys(pulled.watermarks).sort(), ['alerts', 'decisions']);
   // Watermarks are the newest `created_at` of each stream — what the next poll will ask for. (Alerts run 00–08 h,
@@ -51,6 +54,12 @@ test('SourceFetchEvents_PagesEveryListing_AndReportsWatermarks', async () => {
   // Paging: 450 alerts at the API's own 200-row cap is three pages, 30 decisions is one.
   assert.equal(m.hits.filter((h) => h.startsWith('/api/alerts')).length, 3);
   assert.equal(m.hits.filter((h) => h.startsWith('/api/decisions')).length, 1);
+
+  // Progress lines mirror those requests: 3 alert pages + 1 decision page, each naming its stream and total.
+  assert.equal(lines.length, 4);
+  assert.match(lines[0], /^Fetching \/api\/alerts: page 1\/3, 200 row\(s\) so far\.$/);
+  assert.match(lines[2], /^Fetching \/api\/alerts: page 3\/3, 450 row\(s\) so far\.$/);
+  assert.match(lines[3], /^Fetching \/api\/decisions: page 1\/1, 30 row\(s\) so far\.$/);
 
   m.close();
 });

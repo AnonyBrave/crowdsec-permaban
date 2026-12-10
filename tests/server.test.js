@@ -219,6 +219,16 @@ test('Server_EndToEnd_Refresh_Ban_Unban_AndSse', async () => {
     assert.equal(r2.autoBansTotal, 1);                               // an idle cycle keeps the card number steady
     assert.equal(cycles[1].data.banned[0].ip, ALERT_IP);            // cycle 2: it is in the Banned view
 
+    // Mid-cycle progress frames: the server forwards each pipeline `progress(...)` call as its own SSE frame, so a browser
+    // opened on a long first import watches it advance. The mock answers page 1/1, and the rule auto-ban plus the closing
+    // duration line always fire.
+    const prog = await waitFor(() => sse.frames.filter((f) => f.event === 'progress').length >= 3 &&
+      sse.frames.filter((f) => f.event === 'progress'), 8000, 'no SSE progress frames during the cycle');
+    assert.ok(prog.some((f) => /^Fetching \/api\/alerts: page 1\/1, \d+ row\(s\) so far\.$/.test(f.data.line)));
+    assert.ok(prog.some((f) => f.data.line.startsWith('Auto-banning candidate')));
+    assert.match(prog[prog.length - 1].data.line, /^Cycle finished in \d+(\.\d)? s\.$/);
+    assert.ok(prog.every((f) => Date.parse(f.data.at) > 0), 'every progress frame carries its own timestamp');
+
     // One-click Unban on the Banned row: the decision disappears server-side, so the liveness sync marks it expired.
     const unb = await postJson(port, '/api/unban', { decisionId: r2.banned[0].id });
     assert.equal(r2.banned[0].id, 100);                      // the mock assigned id 100 to ban #1

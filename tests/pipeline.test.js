@@ -37,15 +37,18 @@ function mockSource(events) {
 }
 
 // `fetcher` is the imported-list seam (async url → list text); when it throws, the pipeline logs and keeps its state.
+// `progress` collects the pipeline's mid-cycle progress lines (the SSE `progress` frames in production) so a test can
+// watch a long cycle's phases instead of only its end result.
 function harness(initialEvents, over = {}, fetcher = async () => '') {
   const dir = tempDir();
   const store = EventStore.open(dir);
   const s = settings(over);
-  const logs = [], notices = [];
+  const logs = [], notices = [], progress = [];
   const source = mockSource(initialEvents);
   const p = new Pipeline({ getSettings: () => s, store, source, log: (l) => logs.push(l), blockFetcher: fetcher });
   p.notifier = (title, body) => notices.push(`${title}: ${body}`);
-  return { dir, store, settings: s, pipeline: p, source, logs, notices };
+  p.onProgress = (line) => progress.push(line);
+  return { dir, store, settings: s, pipeline: p, source, logs, notices, progress };
 }
 
 // A foreign recidivist with no active ban: three expired bans + 50 events → candidate, score 1650.
@@ -421,5 +424,30 @@ test('BannedSnapshot_CapsDeliveredRows_ButReportsExactTotals', async () => {
   assert.equal(r.uniqueBannedIps, 256);              // and the exact unique-IP count of that same full set
   assert.equal(r.banned.length, 2000);               // one row short: the cap held
   assert.equal(r.dashboard.bannedIps, 256);          // dashboard series measured over the full set too
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('ProgressLines_ReportEachFetchedPage_AndTheCycleDuration', async () => {
+  // A fresh deployment's first cycle pages through ~130 API requests before any number exists. The pipeline used to be
+  // silent for all of it; now every page and the closing duration go through `progress`, which the server forwards as an
+  // SSE `progress` frame (see server.js) and this harness collects. Rule auto-bans also announce themselves live.
+  // A source that ignores the second argument (an older ISource, or any fixture below) still works: it just contributes
+  // no page lines, so this fixture injects one that reports like core/source.js does.
+  const h = harness(seeds());
+  h.source.fetchEvents = async (_, progress) => {
+    for (let page = 1; page <= 3; page++) progress?.(`Fetching /api/alerts: page ${page}/3, ${page * 200} row(s) so far.`);
+    return seeds().map((e) => ({ ...e }));
+  };
+  const r = await h.pipeline.runCycle();
+
+  assert.ok(h.progress.some((l) => /^Fetching \/api\/alerts: page \d+\/\d+, \d+ row\(s\) so far\.$/.test(l)), 'page lines come from the source seam');
+  assert.ok(h.progress.some((l) => l.startsWith('Auto-banning candidate 1.2.3.4')), 'the rule ban is announced while it runs');
+  const last = h.progress[h.progress.length - 1];
+  assert.match(last, /^Cycle finished in \d+(\.\d)? s\.$/);   // duration line closes the cycle
+
+  // Progress lines are also ordinary activity lines: `progress()` logs them, so an SSE-less user still sees them.
+  assert.ok(h.logs.some((l) => l === last), 'the same line lands in the activity log');
+  assert.equal(r.autoBansIssued, 1);
+
   fs.rmSync(h.dir, { recursive: true, force: true });
 });

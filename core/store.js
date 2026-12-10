@@ -73,6 +73,13 @@ export class EventStore {
     this.blockBans = new Map();         // imported-list IPs the app manages: ip -> {ip, addedAt, removedAt, sources:[urls]}
     this.listSyncs = new Map();          // url -> ISO stamp of that URL's last successful fetch; persisted so restarts keep every schedule
     this.appendedSinceCompact = 0;
+    // Day buckets, maintained incrementally (see addDayRows / rebuildDayIndex). The dashboard series used to scan the
+    // whole store: with ~260k stored events that is extra full passes per cycle for a window of 30 days. So each day keeps
+    // only what those series read — its row count and its scenario tallies (`day -> Map(scenario -> events)`). Countries
+    // are deliberately NOT bucketed by day: `topCountries` counts *currently banned IPs* per country, and the liveness
+    // sweep expires decisions inside old buckets — a per-day ban set would go stale there and change the numbers, so that
+    // series keeps its own single pass instead (see topCountries).
+    this.dayCounts = new Map();          // day -> {events, scenarios:Map}
     // History watermark per stream: how far the source pull covered each listing (`{alerts, decisions}`). Persisted so
     // a restart resumes the incremental pull instead of re-downloading hundreds of thousands of rows for nothing.
     this.since = { alerts: null, decisions: null };
@@ -130,6 +137,10 @@ export class EventStore {
     // Re-apply the local deltas recorded by earlier launches.
     for (const e of this.events.values())
       if (e.kind === 'decision' && this.expiredOverrides.has(Number(e.id))) e.expired = true;
+
+    // The day buckets are derived, never persisted: build them once from the loaded log so a restart's first cycle reads
+    // the dashboard series from memory instead of scanning every row again.
+    this.rebuildDayIndex();
   }
 
   // ------------------------------------------------------------------ writes
@@ -151,6 +162,10 @@ export class EventStore {
       try { fs.appendFileSync(this.logPath, lines); this.appendedSinceCompact += fresh.length; }
       catch (err) { this._degrade(`append ${this.logPath}: ${err.message}`); }
     }
+    // The day index follows the rows: only the newly added ones are counted, so a repeat poll costs one step per new row
+    // instead of a full-store pass. A refresh of an existing key changes nothing here — the old row already stands in its
+    // bucket, and the same-key replacement keeps the same timestamp semantics the log has always had.
+    if (fresh.length > 0) this.addDayRows(fresh);
     return fresh.length;
   }
 
@@ -166,6 +181,7 @@ export class EventStore {
         removed++;
       }
     }
+    if (removed > 0) this.rebuildDayIndex();   // rows left the buckets: recount what survives, once
     return removed;
   }
 
@@ -267,7 +283,8 @@ export class EventStore {
       }, null, 2));
 
       if (compact) {
-        // Materialize the deltas into the log rows and start fresh.
+        // Materialize the deltas into the log rows and start fresh. The rewritten log holds exactly `this.events`, so
+        // the day buckets keep standing unchanged — no rebuild needed after a compact, one write pass per cycle stays one.
         for (const e of this.events.values())
           if (e.kind === 'decision' && this.expiredOverrides.has(Number(e.id))) e.expired = true;
         fs.writeFileSync(this.logPath, [...this.events.values()].map((e) => JSON.stringify(e)).join('\n') + '\n');
@@ -291,44 +308,78 @@ export class EventStore {
 
   totalEvents() { return this.events.size; }
 
-  /// Per-IP aggregates, same semantics as GetIpAggregates().
+  /// Day buckets for freshly added rows: one step per new row, so a repeat poll never rescans the store.
+  addDayRows(rows) {
+    for (const e of rows) {
+      const day = e.ts.slice(0, 10);   // ts is ISO-8601 UTC → the first ten characters are the day
+      let b = this.dayCounts.get(day);
+      if (!b) { b = { events: 0, scenarios: new Map() }; this.dayCounts.set(day, b); }
+      b.events++;
+      if (e.kind === 'alert' && e.scenario) b.scenarios.set(e.scenario, (b.scenarios.get(e.scenario) ?? 0) + (e.eventsCount ?? 0));
+    }
+  }
+
+  /// Rebuild the buckets from the surviving rows — used after retention deletes rows and on load, where whole days vanish.
+  rebuildDayIndex() {
+    this.dayCounts = new Map();
+    for (const e of this.events.values()) {
+      const day = e.ts.slice(0, 10);
+      let b = this.dayCounts.get(day);
+      if (!b) { b = { events: 0, scenarios: new Map() }; this.dayCounts.set(day, b); }
+      b.events++;
+      if (e.kind === 'alert' && e.scenario) b.scenarios.set(e.scenario, (b.scenarios.get(e.scenario) ?? 0) + (e.eventsCount ?? 0));
+    }
+  }
+
+  /// Per-IP aggregates, same semantics as GetIpAggregates(). **One pass** over the store: the old code walked every row
+  // three times (base counters, then the scenario sets, then the "most recent country" tie-break). Each of those needs
+  // only what a single walk can collect — `firstSeen`/`lastSeen` are min/max over all rows for that IP, and the country
+  // rule is just "the row with the greatest (ts, id) carrying a country", so one running best per IP reproduces the SQL
+  // window function's tie-break exactly. Fewer passes matter because the deployment now holds hundreds of thousands of
+  // rows and this runs on every cycle: scoring, the Banned view join, and the profile modal all read it.
   aggregates() {
     const byIp = new Map();
-    const mutate = (ip, fn) => {
-      let a = byIp.get(ip);
-      if (!a) { a = { ip, eventCount: 0, alertCount: 0, banCount: 0, scenarioCount: 0, firstSeen: null, lastSeen: null, country: '', currentlyBanned: false }; byIp.set(ip, a); }
-      fn(a);
-    };
-
-    const scenariosByIp = new Map();   // ip -> Set(scenario)
     for (const e of this.events.values()) {
       if (!e.ip) continue;
-      mutate(e.ip, (a) => {
-        if (e.kind === 'alert') { a.eventCount += e.eventsCount ?? 0; a.alertCount++; }
-        if (e.kind === 'decision' && e.decisionType === 'ban' && (e.decisionAction ?? '') !== 'unban') a.banCount++;
-        if (e.ts < a.firstSeen || a.firstSeen === null) a.firstSeen = e.ts;
-        if (e.ts > a.lastSeen || a.lastSeen === null) a.lastSeen = e.ts;
-        if (e.kind === 'decision' && e.decisionType === 'ban' && (e.decisionAction ?? '') !== 'unban' && !e.expired) a.currentlyBanned = true;
-      });
-      if (e.kind === 'alert' && e.scenario) {
-        if (!scenariosByIp.has(e.ip)) scenariosByIp.set(e.ip, new Set());
-        scenariosByIp.get(e.ip).add(e.scenario);
+      let a = byIp.get(e.ip);
+      if (!a) {
+        // Declared once, in a fixed order, and never reshaped afterwards: V8 keeps these records in the same fast shape
+        // across every IP. The scratch fields (`scenarios`, `countryTs`, `countryId`) belong to that shape and are blanked
+        // at the end instead of deleted — `delete` switches each record to dictionary mode, which measured slower than
+        // the three-pass code it replaces (43 ms vs ~17 ms over ~260k rows).
+        a = { ip: e.ip, eventCount: 0, alertCount: 0, banCount: 0, scenarioCount: 0, firstSeen: null, lastSeen: null,
+          country: '', currentlyBanned: false, scenarios: null, countryTs: undefined, countryId: undefined };
+        byIp.set(e.ip, a);
       }
-    }
+      if (e.kind === 'alert') { a.eventCount += e.eventsCount ?? 0; a.alertCount++; }
+      const isBan = e.kind === 'decision' && e.decisionType === 'ban' && (e.decisionAction ?? '') !== 'unban';
+      if (isBan) a.banCount++;
+      if (e.ts < a.firstSeen || a.firstSeen === null) a.firstSeen = e.ts;
+      if (e.ts > a.lastSeen || a.lastSeen === null) a.lastSeen = e.ts;
+      if (isBan && !e.expired) a.currentlyBanned = true;
 
-    // Most recent known country per IP (ts desc, id desc — same tie-break as the SQL window function).
-    const latestCountry = new Map();
-    for (const e of this.events.values()) {
-      if (!e.ip || !e.country) continue;
-      const prev = latestCountry.get(e.ip);
-      if (prev === undefined || e.ts > prev.ts || (e.ts === prev.ts && Number(e.id) > Number(prev.id)))
-        latestCountry.set(e.ip, { ts: e.ts, id: Number(e.id), country: e.country });
+      // Scenario names per IP: the set replaces the old `scenariosByIp` map, sized in the same walk.
+      if (e.kind === 'alert' && e.scenario) {
+        if (!a.scenarios) a.scenarios = new Set();
+        a.scenarios.add(e.scenario);
+      }
+      // Most recent known country (ts desc, id desc — same tie-break as the SQL window function): keep only the running
+      // best per IP instead of a second full pass.
+      if (e.country) {
+        const id = Number(e.id);
+        if (a.countryTs === undefined || e.ts > a.countryTs || (e.ts === a.countryTs && id > a.countryId)) {
+          a.countryTs = e.ts; a.countryId = id; a.country = e.country;
+        }
+      }
     }
 
     const out = [];
     for (const a of byIp.values()) {
-      a.scenarioCount = scenariosByIp.get(a.ip)?.size ?? 0;
-      a.country = latestCountry.get(a.ip)?.country ?? '';
+      // Derived fields, then blank the scratch ones so the shape stays exactly what scoring and the UI already expect:
+      // no Set, no ts/id columns. `delete` is avoided on purpose — it turns these records into V8 dictionary-mode objects,
+      // which measured slower than the three-pass code it replaces (43 ms vs ~17 ms over ~260k rows).
+      a.scenarioCount = a.scenarios?.size ?? 0;
+      a.scenarios = null; a.countryTs = undefined; a.countryId = undefined;
       out.push(a);
     }
     return out;
@@ -351,33 +402,29 @@ export class EventStore {
     return list;
   }
 
+  /// Daily event counts over the window: read straight from the day buckets, so cost is one step per day in the window —
+  // not one per stored row. A window with no bucket for those days answers as all zeros without a scan at all; that covers
+  // both an entirely newer window and an older one, exactly where the full pass used to report 0 per day.
   dailyEventCounts(days, until) {
     const span = Math.max(1, days);
     const lastDay = new Date(until); lastDay.setUTCHours(0, 0, 0, 0);
     const firstDay = new Date(lastDay); firstDay.setUTCDate(lastDay.getUTCDate() - (span - 1));
-    const from = ISO(firstDay), to = ISO(new Date(lastDay.getTime() + 86400000));
-
-    const counts = new Map();
-    for (const e of this.events.values()) {
-      if (e.ts < from || e.ts >= to) continue;
-      const day = e.ts.slice(0, 10);   // ts is ISO-8601 UTC → substr(ts,1,10) is the day
-      counts.set(day, (counts.get(day) ?? 0) + 1);
-    }
 
     const list = [];
     for (let i = 0; i < span; i++) {
       const d = new Date(firstDay.getTime() + i * 86400000);
-      const day = d.toISOString().slice(0, 10);
-      list.push({ date: day, events: counts.get(day) ?? 0 });   // every day of the window present, gaps included
+      const day = d.toISOString().slice(0, 10);   // every day of the window present, gaps included
+      list.push({ date: day, events: this.dayCounts.get(day)?.events ?? 0 });
     }
     return list;
   }
 
+  /// Scenario totals over the whole history, summed from the day buckets (one step per stored day). Same numbers as a
+  // full scan: each alert row stands in exactly one bucket.
   topScenarios(n) {
     const by = new Map();
-    for (const e of this.events.values()) {
-      if (e.kind !== 'alert' || !e.scenario) continue;
-      by.set(e.scenario, (by.get(e.scenario) ?? 0) + (e.eventsCount ?? 0));
+    for (const b of this.dayCounts.values()) {
+      for (const [name, events] of b.scenarios) by.set(name, (by.get(name) ?? 0) + events);
     }
     return [...by.entries()].map(([name, events]) => ({ name, events, bans: 0 }))
       .sort((a, b) => b.events - a.events).slice(0, Math.max(1, n));

@@ -33,9 +33,19 @@ export class Pipeline {
     // and keeps working.
     this.since = { alerts: null, decisions: null };
     if (store?.since) Object.assign(this.since, store.since);
+    // Progress seam: the first cycle of a fresh deployment pages through ~130 API requests before any number exists, so
+    // `runCycle` reports page counts while fetching and per-IP work while banning. `onProgress` is optional (tests stay silent);
+    // the server forwards each call to its activity log *and* pushes it as an SSE `progress` frame, which is what lets a
+    // browser watch the first cycle instead of staring at "starting…" for minutes.
+    this.onProgress = null;
   }
 
   setSource(source) { this.source = source; }
+
+  progress(line) {
+    this.log(line);
+    if (this.onProgress) this.onProgress(line);
+  }
 
   /// Multiple imported lists — run right after the liveness sync (so `activeDecisions()` is current). Each enabled row
   /// downloads on its own schedule (`refreshMinutes`; a URL never fetched is due immediately), permanent-bans every IP it
@@ -128,6 +138,7 @@ export class Pipeline {
       // 2) Removal pass over every tracked entry, after bans so re-adds have closed their windows. For each refreshing list that misses the IP, its source ends; a global window opens only when no refreshing list claims it any more (`sources` empty), and the unban fires once the **longest** configured grace among this cycle's downloads has run out. A source with an open window from earlier cycles stays eligible: every refreshing list confirms the absence in its real listing, so the unban runs under whichever of those URLs still has cap left.
       const tracked = [...this.store.blockTracked()];
       const unbanMsMax = Math.max(0, ...fetched.map((f) => f.cfg.unbanMinutes)) * 60_000;   // union rule: longest wins
+      let unbansSkipped = 0;   // cap exhausted this cycle: those IPs stay tracked and the next cycle finishes them
 
       for (const e of tracked) {
         const relevant = fetched.filter((f) => !f.ips.has(e.ip));   // refreshing lists that all confirm this IP is missing
@@ -138,7 +149,7 @@ export class Pipeline {
         if (Date.parse(entry.removedAt) + unbanMsMax > Date.now()) continue;   // the longest grace among the downloading lists is open
 
         const f = relevant.find((x) => x.remaining > 0);      // one of these URLs' cap pays for this unban, counted against that list
-        if (!f) continue;                                     // no URL has room left: ownership stays with its (closed/kept) sources
+        if (!f) { unbansSkipped++; continue; }                // no URL has room left: ownership stays with its (closed/kept) sources
         const d = byIp.get(e.ip);
         if (!d) {                                             // no active decision to delete → every refreshing list's ownership is done
           this.store.completeBlockUnban(e.ip);
@@ -155,6 +166,8 @@ export class Pipeline {
       result.blocklistAdded = addedAll.length;
       result.blocklistUnbanned = unbannedAll.length;
       result.blocklistTracked = this.store.blocklistSnapshot().tracked;   // after bans/removals, what the lists own now
+      if (unbansSkipped > 0)
+        progress(`Blocklist unbans: ${unbansSkipped} IP(s) still due but over this cycle's cap — they stay tracked and continue next cycle.`);
     }
 
     result.blocklistSkip = successCount > 0 ? null : (anyFetchFailed ? 'fetch failed' : 'not due');
@@ -220,14 +233,19 @@ export class Pipeline {
 
   async runCycle() {
     const s = this.getSettings();
+    const startedAt = Date.now();   // reported in the cycle's closing activity line (see the end of this method)
     const result = { at: new Date().toISOString(), eventsFetched: 0, newEvents: 0, totalEvents: 0, autoBansIssued: 0 };
 
     // 1) Fetch + persist. The source is told what we already hold so a repeat poll only downloads new alerts; the
     // decision listing is always re-read (a ban row changes when it expires), and its watermark is kept for sources
     // that can window it. A failed pull leaves `since` untouched, so history is never advanced past data we lost.
+    // `progress` feeds the seam declared in the constructor: page counts while downloading, per-IP work while banning,
+    // so a long first cycle stays visibly alive instead of silent for minutes. Sources that ignore the extra argument
+    // (test fixtures, an older ISource) keep working.
+    const progress = (line) => this.progress(line);
     let events = [];
     try {
-      const pulled = await this.source.fetchEvents(this.since);
+      const pulled = await this.source.fetchEvents(this.since, progress);
       if (!Array.isArray(pulled) && pulled?.watermarks) {   // incremental-capable source: remember what it covered
         for (const stream of ['alerts', 'decisions']) {
           const w = pulled.watermarks[stream];
@@ -293,6 +311,7 @@ export class Pipeline {
 
       if (decision.action === Action.AutoBan && !autoBannedByStore.has(c.ip) && !c.currentlyBanned) {
         const reason = `${s.banReasonPrefix}: ${decision.reason}`;
+        progress(`Auto-banning candidate ${c.ip} — ${decision.reason}`);
         const ban = await this.source.ban(c.ip, s.permanentDuration, reason, s.banScenario);
 
         if (ban.success) {
@@ -403,6 +422,10 @@ export class Pipeline {
 
     if (result.newEvents > 0)
       this.log(`Sync: ${result.eventsFetched} fetched (${result.newEvents} new), ${result.totalEvents} stored.`);
+
+    // The cycle's own timing belongs in the activity log too: it tells a watching user whether the next poll is seconds
+    // or minutes away, and makes a slow first import obvious instead of silent.
+    progress(`Cycle finished in ${((Date.now() - startedAt) / 1000).toFixed(1)} s.`);
 
     const persisted = this.store.persist();   // one write pass per cycle, never in the middle of scoring
     result.storeWarning = this.store.warning ?? null;

@@ -101,8 +101,10 @@ function makeShim() {
     addEventListener: (t, f) => {},          // app.js wires profile-modal close on the document itself
   };
   const eventSources = [];
-  class FakeEventSource { constructor(url) { this.url = url; eventSources.push(this); } addEventListener(t, f) {} close() {} }
-  return { els, document, FakeEventSource };
+  class FakeEventSource { constructor(url) { this.url = url; eventSources.push(this); } addEventListener(t, f) { (this.handlers ??= {})[t] = f; } close() {} }
+  // The shim keeps every instance the page constructed: `handlers` records what was wired where, which is exactly what
+  // app.js's rebind seam (`__testRebindEventSource`) needs in order to hand a test a fresh, inspectable EventSource.
+  return { els, document, FakeEventSource, eventSources };
 }
 
 const attrsOf = (raw) => Object.fromEntries([...raw.matchAll(/(\w+)="([\d.]+)"/g)].map((m) => [m[1], Number(m[2])]));
@@ -114,14 +116,25 @@ async function runUi() {   // shim + server: install globals, import the page's 
   const { child, port } = await startServer(dir, { PERMABAN_BASE_URL: `http://127.0.0.1:${mock.port}`, PERMABAN_USERNAME: CREDS.username, PERMABAN_PASSWORD: CREDS.password });
 
   const realFetch = globalThis.fetch;
-  const { els, document, FakeEventSource } = makeShim();
+  const { els, document, FakeEventSource, eventSources } = makeShim();
   globalThis.document = document;
   globalThis.EventSource = FakeEventSource;
   globalThis.fetch = (p, opts) => realFetch(`http://127.0.0.1:${port}${p}`, opts);
 
-  const app = await import(APP_JS);   // module init runs loadState() through the shim — imports must resolve for real
+  const app = await import(APP_JS);   // module init runs loadState() through the shim — imports must resolve for real. Node
+  // caches an ES module per resolved specifier, so only the FIRST runUi in this process gets its own page instance: every
+  // later one receives the cached module whose `es` and state belong to that first shim. The tests below therefore drive
+  // cycles through the *server* (which is fresh each time) and reach the page's SSE handlers through app.js's own seam,
+  // which re-runs the shipped wiring against whatever globals are installed now.
   return {
     els, dir, child, mock, app,
+    es: () => {                     // a function on purpose, resolved at call time. The page wires its SSE handlers once, in
+    // module scope; the seam below (and this accessor) point at the *rebuilt* instance, so read it from the probe the
+    // rebind returns instead of the list built during init — that one belongs to the cached import.
+      const next = app.__testRebindEventSource?.();
+      assert.ok(next, 'app.js no longer exposes the seam that rebinds its SSE handlers');
+      return next;
+    },
     refresh: () => realFetch(`http://127.0.0.1:${port}/api/refresh`, { method: 'POST' }).then((r) => r.json()),
     render: (snap) => app.renderCycle(snap),
     guard: (hostId, fn) => app.guard(hostId, fn),   // the exported seam, same one a browser page ignores
@@ -245,6 +258,27 @@ test('Ui_LoadStatePaintsTheDashboardWithoutARefreshClick', async () => {
     assert.ok(els.activityLog.innerHTML.includes('line'), 'the activity log is part of load and must come back on the page');
 
     assert.ok(els.dataDirLine.textContent.includes('mode'), `load did not report the data directory/mode: ${els.dataDirLine.textContent}`);
+  } finally {
+    cleanup(); child.kill(); mock.server.closeAllConnections?.(); await new Promise((r) => mock.server.close(() => r()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// A mid-cycle `progress` frame must paint immediately: during a fresh deployment's ~130-page first import the browser has
+// nothing else to show, so each frame prepends its line to the Activity tab and keeps the status at "starting…" until a
+// real cycle frame arrives. This drives app.js's own SSE handler through the shim — no server round-trip needed.
+test('Ui_ProgressFramePaintsTheActivityLogLive', async () => {
+  const { els, es, dir, child, mock, cleanup } = await runUi();
+  try {
+    const frame = es()?.handlers?.progress;                // the shim records what the seam wired onto its instance
+    assert.ok(frame, 'app.js never registered a progress handler on the EventSource');
+
+    frame({ data: JSON.stringify({ at: '2026-12-10T09:00:00.000Z', line: 'Fetching /api/alerts: page 40/130, 8000 row(s) so far.' }) });
+    assert.ok(els.activityLog.innerHTML.includes('page 40/130'), 'the progress line did not reach the Activity tab');
+    assert.equal(els.status.textContent, 'starting…', 'mid-cycle progress made the page look connected');
+
+    frame({ data: JSON.stringify({ at: '2026-12-10T09:00:05.000Z', line: 'Cycle finished in 41.7 s.' }) });
+    assert.ok(els.activityLog.innerHTML.includes('Cycle finished'), 'the newest progress line replaced the log instead of growing it');
   } finally {
     cleanup(); child.kill(); mock.server.closeAllConnections?.(); await new Promise((r) => mock.server.close(() => r()));
     fs.rmSync(dir, { recursive: true, force: true });

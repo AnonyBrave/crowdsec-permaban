@@ -83,6 +83,13 @@ pipeline.onCycle = (result) => {
   const payload = `event: cycle\ndata: ${JSON.stringify(result)}\n\n`;
   for (const res of sseClients) { try { res.write(payload); } catch { sseClients.delete(res); } }
 };
+// Mid-cycle progress lines: the pipeline calls this while it pages through the API and while rule bans run, so a browser
+// opened on a fresh deployment watches the import advance instead of waiting minutes for the first `cycle` frame.
+// Same severity colouring as the activity log; the frame carries only the line, never a snapshot.
+pipeline.onProgress = (line) => {
+  const payload = `event: progress\ndata: ${JSON.stringify({ at: new Date().toISOString(), line })}\n\n`;
+  for (const res of sseClients) { try { res.write(payload); } catch { sseClients.delete(res); } }
+};
 
 // ── HTTP ────────────────────────────────────────────────────────────────────
 
