@@ -343,4 +343,10 @@ test('Ui_ThemeSelectorsMatchTheAttributeApplyThemeWrites', () => {
   assert.ok(seg.some((r) => !r.includes('data-theme')), 'no theme-independent selected-segment rule');
   assert.ok(seg.some((r) => r.includes('data-theme="light"') && r.includes('background:#fff')),
     'the selected segment has no light-theme treatment');
+
+  // The sidebar nav rule paints every button it contains on :hover, and the switcher sits inside that sidebar — an id
+  // selector outranks the class-based selected-state rules, so hovering the very segment that is active repainted it to a
+  // flat grey chip and hid which option was chosen. The hover must be neutralised for these segments specifically.
+  assert.ok(/\.seg3 button:hover\s*\{[^}]*background:\s*none/.test(css),
+    'the sidebar hover rule wins over the selected theme segment, so hovering it hides the choice');
 });

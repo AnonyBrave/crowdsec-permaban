@@ -90,9 +90,13 @@ label.switch.master { min-height:36px; }
 .seg3 button { flex:none; width:auto; justify-content:center; min-height:36px; padding:8px 6px; font-size:12px; gap:0; color:var(--muted); border-radius:.5rem; }
 .seg3 button svg { width:17px;height:17px; } .seg3 button span{ position:absolute; clip-path:inset(50%); height:1px; overflow:hidden; white-space:nowrap; }
 /* Active segment: a translucent accent fill reads on the navy sidebar, but in light mode it would look like a selected
-   option already, so that theme swaps it for a raised white chip — the same card-on-gray pattern as everywhere else. */
+   option already, so that theme swaps it for a raised white chip — the same card-on-gray pattern as everywhere else.
+   The nav hover rule is kept off these segments: hovering an option must not repaint it, or the cursor hides which one is on. */
+.seg3 button:hover { background:none; }
 .seg3 button[aria-checked="true"], .seg3 button.on { background: rgba(2,132,197,.25); color:var(--accent); font-weight:600; }
+.seg3 button[aria-checked="true"]:hover, .seg3 button.on:hover { background: rgba(2,132,197,.4); color:var(--accent); }
 html[data-theme="light"] .seg3 button[aria-checked="true"], html[data-theme="light"] .seg3 button.on { background:#fff; box-shadow: var(--shadow); color: var(--text); }
+html[data-theme="light"] .seg3 button[aria-checked="true"]:hover, html[data-theme="light"] .seg3 button.on:hover { background:#eef4f9; }
 
 .lastcard { background: var(--soft); border-radius: var(--radius); padding: 12px; }
 .lastcard .lbl { margin:0; font-size:11px; text-transform:uppercase; letter-spacing:.06em; font-weight:700; color:var(--muted); }
