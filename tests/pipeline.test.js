@@ -188,6 +188,8 @@ test('MasterSwitchOff_NoBanIsIssuedEvenAboveTheGate', async () => {
 });
 
 // ── imported lists (dedicated tab rows): ban on arrival, per-URL schedules/ownership, union removal windows, unban by the live decision id ───────
+
+// Canonical row helper: `listRow` builds a dedicated-tab row, `listSettings` wraps it as the settings array.
 const listRow = (rowOver = {}) => ({ url: 'https://example.test/list', enabled: true, banScenario: 'blocklist/permaban', refreshMinutes: 60, unbanMinutes: 1440, capPerCycle: 200, ...rowOver });
 // Canonical rows. Tests drive immediate refetches through `state.json` stamps (same URL) — a restart-resumed schedule key is the URL, not the row object.
 const listSettings = (rowOver = {}) => settings({ blocklists: [listRow(rowOver)] });
@@ -208,7 +210,7 @@ test('BlocklistFirstRun_BansEveryListedIp_AndCountsTheLifetimeTotal', async () =
   assert.deepEqual(h.source.calls.map((c) => c.ip), ['198.51.100.4', '5.6.7.8']);
   // The ban uses this row's own scenario, not the global auto-ban `manual/web-ui`.
   assert.equal(h.source.calls[0].scenario, 'blocklist/permaban');
-  assert.equal(r.autoBansIssued, 2);
+  assert.equal(r.autoBansIssued, 0);   // list bans never count as rule auto-bans: no webhook alert for an imported list
   assert.equal(r.autoBansTotal, 2);
   assert.match(h.source.calls[0].reason, /^permaban: imported blocklist$/);
 
@@ -221,6 +223,38 @@ test('BlocklistFirstRun_BansEveryListedIp_AndCountsTheLifetimeTotal', async () =
   // The first cycle is baseline: bans are logged and counted, notifications stay quiet (same rule as every candidate).
   assert.ok(h.logs.some((l) => l.includes('BLOCKLIST-BANNED 198.51.100.4')));
   assert.equal(fetchCalls.length, 1);
+
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('BlocklistBans_NeverReachTheWebhook_RuleAutoBansStillDo', async () => {
+  // The deployment issue this guards: a list row re-bans up to `capPerCycle` IPs every cycle, so those POSTs used to
+  // bury the rule auto-bans a human reads (and flood Discord with `(1/4)…(4/4)` chunks of list noise).
+  const h = harness(seeds(), listSettings({ capPerCycle: 200 }), async () => '203.0.113.7\n203.0.113.8');
+
+  // Cycle 1 is the baseline: it issues every ban (list + rule) yet stays silent, and the list bans really were posted.
+  const r1 = await h.pipeline.runCycle();
+  assert.equal(h.notices.length, 0);
+  assert.equal(r1.blocklistAdded, 2);
+  assert.ok(h.logs.some((l) => l.includes('BLOCKLIST-BANNED 203.0.113.7')));
+
+  // Cycle 2: the schedule is not due yet, so no new ban is issued and there is nothing to announce — list bans never
+  // create webhook traffic of their own.
+  const r2 = await h.pipeline.runCycle();
+  assert.equal(r2.blocklistSkip, 'not due');
+  assert.equal(r2.autoBansIssued, 0);
+  assert.equal(h.notices.length, 0);
+
+  // Cycle 3 forces a refetch (same trick as the schedule test: rewind this URL's stamp in `state.json`). The list still
+  // claims both IPs, so nothing is added or unbanned — yet the cycle re-bans them on the server (`recordAutoBan` refreshes
+  // their records), which is exactly what used to send every tracked IP back to the webhook. Only one message may appear:
+  // the candidate alert for the recidivist the rules flagged on cycle 1, and it must carry no "imported list ban" line.
+  h.store.setListSync('https://example.test/list', '2020-01-01T00:00:00.000Z');
+  const r3 = await h.pipeline.runCycle();
+  assert.equal(r3.blocklistSkip, null);                    // the list really was downloaded this cycle
+  assert.ok(h.source.calls.length >= 2);                   // …and both IPs are still tracked
+  for (const n of h.notices) assert.ok(!n.includes('imported list ban'), `list ban leaked into the webhook: ${n}`);
+  for (const n of h.notices) assert.ok(!n.includes('imported list ban'), `list ban leaked into the webhook: ${n}`);
 
   fs.rmSync(h.dir, { recursive: true, force: true });
 });

@@ -73,6 +73,9 @@ export class EventStore {
     this.blockBans = new Map();         // imported-list IPs the app manages: ip -> {ip, addedAt, removedAt, sources:[urls]}
     this.listSyncs = new Map();          // url -> ISO stamp of that URL's last successful fetch; persisted so restarts keep every schedule
     this.appendedSinceCompact = 0;
+    // History watermark per stream: how far the source pull covered each listing (`{alerts, decisions}`). Persisted so
+    // a restart resumes the incremental pull instead of re-downloading hundreds of thousands of rows for nothing.
+    this.since = { alerts: null, decisions: null };
   }
 
   get logPath() { return path.join(this.dir, 'events.ndjson'); }
@@ -115,6 +118,13 @@ export class EventStore {
         if (at) this.listSyncs.set(e.url, at);
       }
       if (legacyUrl && legacyAt && !this.listSyncs.has(legacyUrl)) this.listSyncs.set(legacyUrl, legacyAt);
+      // Fetch watermarks from an earlier launch: a restart resumes the incremental pull instead of re-downloading the
+      // whole history. Anything missing or unparsable stays null → that stream does a full pull once, then advances.
+      const stSince = st.since && typeof st.since === 'object' ? st.since : {};
+      for (const stream of ['alerts', 'decisions']) {
+        const at = stSince[stream];
+        if (typeof at === 'string' && Number.isFinite(Date.parse(at))) this.since[stream] = at;
+      }
     } catch { /* no state yet */ }
 
     // Re-apply the local deltas recorded by earlier launches.
@@ -253,6 +263,7 @@ export class EventStore {
         autoBansTotal: this.bansIssuedTotal,
         blockLists: [...this.listSyncs.entries()].map(([url, at]) => ({ url, at })).sort((a, b) => a.url.localeCompare(b.url)),
         blockBans: [...this.blockBans.values()],
+        since: this.since,   // resume the incremental pull after a restart
       }, null, 2));
 
       if (compact) {

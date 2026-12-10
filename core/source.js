@@ -48,17 +48,40 @@ export class CrowdSecSource {
     if (r.status >= 400) throw new SourceException(`Connection failed: HTTP ${r.status} from ${this.baseUrl}/api/auth/status`);
   }
 
-  async fetchEvents() {
-    const alerts = await this.fetchPaged('/api/alerts', mapAlert);
+  /// Incremental history pull. `/api/alerts` accepts `since_ts` (Go-style spelling, the same one CrowdSec's own API
+  // uses) — a poll after the first one transfers only what changed instead of re-downloading every alert: alerts older
+  // than the lookback window can never gain events, so their ids are final once seen. A malformed/missing stamp falls
+  // back to a full pull, and a failed page leaves the caller's watermark untouched — history is never advanced past data
+  // we did not receive.
+  // The returned watermarks let the caller skip work next poll; only `alerts` is used as one (see below).
+  async fetchEvents(since) {
+    // The stamp is the newest `created_at` already held, pushed back one day: the API compares with `>=`, so a stamp set
+    // exactly at that row would skip any alert created in the same second on the next poll. The overlap costs a handful
+    // of duplicate rows that `store.upsertEvents` dedups, and keeps the watermark honest.
+    const parsed = Number.isFinite(Date.parse(since?.alerts ?? '')) ? Date.parse(since.alerts) : null;
+    const alertStart = Number.isFinite(parsed) ? new Date(Math.max(0, parsed - 86_400_000)).toISOString() : null;
+
+    const alerts = await this.fetchPaged('/api/alerts', mapAlert, alertStart);
+    // The decision listing is deliberately **not** windowed: `since_ts` filters on creation time, so a stamp could hide
+    // an old ban whose expiry just changed. Every active decision the UI reports must be seen, so this stream pays its
+    // full page cost each cycle — and that cost stays small because CrowdSec's own lookback caps the listing.
     const decisions = await this.fetchPaged('/api/decisions?include_expired=true', mapDecision);
-    return [...alerts, ...decisions];
+
+    const newestOf = (rows) => {
+      let max = null;
+      for (const r of rows) if ((r.ts ?? '') > (max ?? '')) max = r.ts;   // ISO-8601 UTC compares as text
+      return max;
+    };
+    return { items: [...alerts, ...decisions], watermarks: { alerts: newestOf(alerts), decisions: newestOf(decisions) } };
   }
 
-  async fetchPaged(path, map) {
+  async fetchPaged(path, map, sinceTs) {
     const results = [];
     for (let page = 1; page <= MAX_PAGES; page++) {
       const sep = path.includes('?') ? '&' : '?';
-      const r = await this.request('GET', `${path}${sep}page=${page}&page_size=${PAGE_SIZE}`);
+      // `page_size=200` is the API's own cap; `since_ts` is what makes a repeat poll cheap.
+      const q = [`page=${page}`, `page_size=${PAGE_SIZE}`, ...(sinceTs ? [`since_ts=${encodeURIComponent(sinceTs)}`] : [])];
+      const r = await this.request('GET', `${path}${sep}${q.join('&')}`);
       if (r.status === 401) throw new SourceAuthException('Authentication failed (HTTP 401). Check the nginx username/password.');
       if (r.status >= 400) throw new SourceException(`HTTP ${r.status} from ${r.url}: ${truncate(r.text, 300)}`);
 

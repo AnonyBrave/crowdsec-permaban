@@ -201,11 +201,15 @@ const server = http.createServer(async (req, res) => {
       if (!cycle.candidates) return send(res, 200, { ok: false, message: cycle.error ?? 'no snapshot to export' });
 
       const json = p.endsWith('.json');
-      const rows = p.includes('candidates') ? cycle.candidates : cycle.banned;
+      // Exports read the store, never the cycle snapshot: a big deployment truncates the Banned grid to its newest
+      // rows (core/pipeline.js), but "download everything" must still deliver every active decision. `activeDecisions()`
+      // carries exactly the fields both formats print, already newest-first.
+      const banned = store.activeDecisions();
+      const rows = p.includes('candidates') ? cycle.candidates : banned;
       const name = p.split('/').pop().replace('.', '-');
       if (json) return download(res, JSON.stringify(rows, null, 2), 'application/json', `${name}`);
 
-      const csv = p.includes('candidates') ? candidatesCsv(cycle.candidates) : bannedCsv(cycle.banned);
+      const csv = p.includes('candidates') ? candidatesCsv(cycle.candidates) : bannedCsv(banned);
       return download(res, csv, 'text/csv', `${name}`);
     }
 

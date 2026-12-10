@@ -9,6 +9,9 @@ import { NOTIFY_CHUNK_LINES } from './notify.js';
 
 const DASHBOARD_DAYS = 14;
 const DASHBOARD_TOP = 5;
+// Row cap for the Banned grid inside one cycle snapshot (see `runCycle`): newest-first, so the visible page of a
+// deployment with hundreds of thousands of bans costs the same as a small one.
+const SNAPSHOT_BANNED_ROWS = 2000;
 
 export class Pipeline {
   /// getSettings: () => settings (live), store, source (ISource+IBanExecutor), log; `blockFetcher(url)` is the list-download seam
@@ -23,6 +26,13 @@ export class Pipeline {
     this.running = false;
     this.timer = null;
     this.busy = null;   // one cycle at a time, like the C# SemaphoreSlim(1,1)
+    // History watermark per stream: `alerts` only ever needs rows created after the newest alert we already hold
+    // (older alerts are final — their events_count cannot grow outside the lookback window), while `decisions` is always
+    // re-read in full because a ban row changes when it expires. Restored from `state.json` on load, so a restart resumes
+    // incrementally. A source that still returns a plain array (test fixtures, an older ISource) simply ignores the argument
+    // and keeps working.
+    this.since = { alerts: null, decisions: null };
+    if (store?.since) Object.assign(this.since, store.since);
   }
 
   setSource(source) { this.source = source; }
@@ -212,10 +222,20 @@ export class Pipeline {
     const s = this.getSettings();
     const result = { at: new Date().toISOString(), eventsFetched: 0, newEvents: 0, totalEvents: 0, autoBansIssued: 0 };
 
-    // 1) Fetch + persist.
+    // 1) Fetch + persist. The source is told what we already hold so a repeat poll only downloads new alerts; the
+    // decision listing is always re-read (a ban row changes when it expires), and its watermark is kept for sources
+    // that can window it. A failed pull leaves `since` untouched, so history is never advanced past data we lost.
     let events = [];
     try {
-      events = await this.source.fetchEvents();
+      const pulled = await this.source.fetchEvents(this.since);
+      if (!Array.isArray(pulled) && pulled?.watermarks) {   // incremental-capable source: remember what it covered
+        for (const stream of ['alerts', 'decisions']) {
+          const w = pulled.watermarks[stream];
+          if (typeof w === 'string' && Number.isFinite(Date.parse(w))) this.since[stream] = w;
+        }
+      }
+      if (this.store?.since) Object.assign(this.store.since, this.since);   // persisted with the cycle's state.json write
+      events = Array.isArray(pulled) ? pulled : (pulled?.items ?? []);
       result.eventsFetched = events.length;
       result.newEvents = this.store.upsertEvents(events);
     } catch (e) {
@@ -231,8 +251,10 @@ export class Pipeline {
     this.store.purgeOlderThan(new Date(Date.now() - Math.max(1, s.historyRetentionDays) * 86400000));
     result.totalEvents = this.store.totalEvents();
 
-    // 1.5) Liveness sync: decisions deleted on the server vanish from the live listing, so mark them expired
-    // locally (within the lookback window). Keeps the Banned view accurate after an unban.
+    // 1.5) Liveness sync: decisions deleted on the server vanish from the live listing, so mark them expired locally.
+    // The id set is built from every decision row this cycle fetched — the decision stream is always re-read in full (see
+    // core/source.js), so nothing that could have gone missing is skipped — and `lookbackStart` restricts the comparison
+    // to the same window the Web UI reports. Keeps the Banned view accurate after an unban.
     const liveDecisionIds = events.filter((e) => e.kind === 'decision').map((e) => Number(e.id));
     const lookbackStart = new Date(Date.now() - Math.max(1, s.webUiLookbackHours ?? 168) * 3600000);
     const marked = this.store.markInvisibleDecisionsExpired(liveDecisionIds, lookbackStart);
@@ -242,13 +264,11 @@ export class Pipeline {
     // before scoring so list-banned IPs leave the candidate pool with `currentlyBanned`.
     const bl = await this.syncBlocklist(s, result);
 
-    // List bans count in the same messages as rule auto-bans: a webhook sees every permanent ban this cycle issued.
+    // List bans are deliberately **not** part of the webhook alert: an imported list re-bans up to `capPerCycle` IPs
+    // every cycle, so those POSTs would bury the rule auto-bans a human actually reads. They stay in the activity log
+    // (one line per ban) and in the Blocklists tab counters. Only candidates the rules banned on their own are announced.
     const autoBannedNow = new Set();
-    const autoBanMessages = [];
-    for (const ip of bl.added) {
-      autoBannedNow.add(ip);                                  // protect from reconcile in the same cycle, like rule bans
-      autoBanMessages.push(`${ip} — imported list ban (${s.permanentDuration})`);
-    }
+    for (const ip of bl.added) autoBannedNow.add(ip);   // protect from reconcile in the same cycle, like rule bans
 
     // 2) Score. IPs already banned are not candidates: they belong in the Banned view and re-enter this list
     // when their ban expires.
@@ -265,6 +285,7 @@ export class Pipeline {
     const notified = new Set(this.store.notifiedIps());
     const newlyNotified = [];
     const failureMessages = [];
+    const autoBanMessages = [];   // rule auto-bans only — imported-list bans never join the webhook alert
 
     // 3) Apply rules.
     for (const c of candidates) {
@@ -317,8 +338,11 @@ export class Pipeline {
       }
     }
 
-    // 5) Reconcile: an app-banned IP whose decision no longer exists was unbanned externally.
-    const activeIps = new Set(this.store.activeDecisions().map((d) => d.ip));
+    // 5) Reconcile: an app-banned IP whose decision no longer exists was unbanned externally. The active-decision set
+    // is built once here and reused by the Banned view below — with hundreds of thousands of stored events, one scan
+    // per cycle instead of three matters more than it looks.
+    const activeDecisions = this.store.activeDecisions();
+    const activeIps = new Set(activeDecisions.map((d) => d.ip));
     for (const ip of [...this.store.autoBannedIps()]) {
       if (!activeIps.has(ip) && !autoBannedNow.has(ip)) {
         this.store.removeAutoBan(ip);
@@ -337,9 +361,9 @@ export class Pipeline {
       };
     });
 
-    // The Banned view joins each active decision with the IP's profile (events, bans, score). Country is
-    // best-known: the profile country (from alerts) wins, the decision country is the fallback.
-    result.banned = this.store.activeDecisions().map((d) => {
+    // The Banned view joins each active decision with the IP's profile (events, bans, score). Country is best-known:
+    // the profile country (from alerts) wins, the decision country is the fallback. Reuses the reconcile scan above.
+    const bannedAll = activeDecisions.map((d) => {
       const p = byIp.get(d.ip);
       return {
         id: d.id, ip: d.ip, scenario: d.scenario, country: (p?.country ? p.country : d.country),
@@ -348,8 +372,17 @@ export class Pipeline {
       };
     });
 
+    // Snapshot size is a real cost now that the deployment holds hundreds of thousands of bans: one cycle's JSON is
+    // rebuilt, pushed to every SSE client and parsed by the browser each poll. The grid needs only the freshest rows
+    // (`app.js` renders `c.banned`, never a server-side window), so the newest page is enough — the exact total stays
+    // available in `bannedTotal`. Newest-first is already the order `activeDecisions()` returns, so this is a plain
+    // truncation. A deployment that wants the whole list downloadable keeps it: `/export/banned.csv` answers from
+    // `store.activeDecisions()`, not from this array.
+    result.bannedTotal = bannedAll.length;
+    result.banned = bannedAll.slice(0, SNAPSHOT_BANNED_ROWS);
+
     // Dashboard: recidivism over the currently-banned IPs, plus the top series.
-    const bannedIps = new Set(result.banned.map((b) => b.ip));
+    const bannedIps = new Set(bannedAll.map((b) => b.ip));
     result.dashboard = {
       bannedIps: bannedIps.size,
       recidivistBannedIps: [...bannedIps].filter((ip) => (byIp.get(ip)?.banCount ?? 0) >= 2).length,
@@ -358,6 +391,7 @@ export class Pipeline {
       topCountries: this.store.topCountries(DASHBOARD_TOP),
     };
 
+    // Rule auto-bans only: the list bans this cycle issued are counted separately and stay out of the webhook alert.
     result.autoBansIssued = autoBanMessages.length;
     // The dashboard card needs both: what this cycle issued, and the lifetime count persisted in `state.json` — a page
     // opened after an idle stretch must show the bans it has been issuing for weeks, not 0.

@@ -214,6 +214,19 @@ local store is the long-term memory; app-issued 100-year bans eventually leave t
 series come from the retained store, not the 7-day window. **Recommendation:** raise `crowdsec.sync.lookback` (e.g.
 `2160h`) on the server and set `webUiLookbackHours` in `settings.json` to match — it is deliberately not in the UI.
 
+## Incremental polling (big deployments)
+
+A deployment that has accumulated hundreds of thousands of alerts cannot afford to re-download them every cycle, so
+`source.fetchEvents(since)` windows the alert listing with `since_ts`: the store persists a watermark per stream in
+`state.json` (`since.alerts` / `since.decisions`), and each poll asks only for alerts created after it (pushed back one
+day because the API compares with `>=`, so same-second rows are never skipped). A malformed or missing stamp falls back
+to a full pull, and a failed page leaves the watermark untouched — history is never advanced past data we did not receive.
+
+Decisions are **not** windowed: `since_ts` filters on creation time, while a ban row changes when it expires, so every
+active decision must be re-read (that listing stays small because CrowdSec's own lookback caps it). Two more guards keep
+one poll cheap: the Banned grid in a cycle snapshot is capped at its newest 2000 rows (`bannedTotal` carries the exact
+count, and `/export/banned.csv|.json` still reads the whole store), and imported-list bans never join the webhook alert.
+
 ## Architecture
 
 ```
@@ -249,13 +262,13 @@ core/source.js  →  core/store.js  →  core/scoring.js  →  core/rules.js  �
 ## Tests
 
 ```powershell
-node --test tests/        # 100 offline tests — no real server, no network beyond localhost; every imported-list fixture uses an injectable per-URL fetcher
+node --test tests/        # 105 offline tests — no real server, no network beyond localhost; every imported-list fixture uses an injectable per-URL fetcher
 ```
 
 rules **11**, scoring **7** (candidate flags included), store **22** (read-only mode, scratch fallback, compaction,
 per-IP profile with raw JSON, garbage dates from the API normalized, alert and decision rows at the same id kept apart,
 the lifetime ban counter counting issuances only + surviving reloads, and imported-list overlay round-trips — per-URL source sets, global absence when all refreshing lists let go, presence in one row closes the window, unban completing ownership *and* the app-ban flag, every URL's `{url,stamp}` schedule restored on relaunch, all frozen under a read-only launch),
-pipeline **12** (baseline, no double ban, external unban, safe-list gate, master switch, read-only cycle, plus five blocklist flows: row scenario `blocklist/permaban` bans every public list IP & counts lifetime; URL/stamp schedule gating + immediate same-cycle unban by its live decision id; one URL's cap spreading its own big listing over cycles; never adopting an active ban somebody else issued; multi-list union presence and longest configured grace wins the global window), server **6** — the E2E spawns the real `server.js` on an ephemeral port (`PERMABAN_PORT=0`) with the poll
+pipeline **13** (baseline, no double ban, external unban, safe-list gate, master switch, read-only cycle, plus five blocklist flows: row scenario `blocklist/permaban` bans every public list IP & counts lifetime; URL/stamp schedule gating + immediate same-cycle unban by its live decision id; one URL's cap spreading its own big listing over cycles; never adopting an active ban somebody else issued; multi-list union presence and longest configured grace wins the global window — and a webhook-policy flow proving imported-list bans/unbans never reach the notifier while rule auto-bans still do), source **4** (paged reads with per-stream watermarks, the incremental `since_ts` alert poll that skips history it already holds, an unparsable stamp falling back to a full pull, ban/unban round-trips answering like the real Web UI), server **6** — the E2E spawns the real `server.js` on an ephemeral port (`PERMABAN_PORT=0`) with the poll
 loop parked (`PERMABAN_START_PAUSED=1`, production never sets it) against a mock nginx-Basic Web UI and asserts what a
 browser sees: static HTML/CSS/JS bytes, SSE frames in order, one-click Ban/Unban round-trip, `/healthz` + profile +
 export routes; plus settings persistence with encrypted credentials (webhook fields included, **and canonical `blocklists` rows — URL/enabled/scenario/refresh/unban/cap — in the Settings round-trip and first-row env seeding including `PERMABAN_BLOCKLIST_SCENARIO`**),
@@ -417,13 +430,17 @@ Publishing hygiene:
 - No tray icon, no balloon notifications: every notification becomes an activity-log line **and** a webhook
   POST when `notifyWebhookUrl` is set (`text` body + Title header, `json`, or `discord` — the last one sends
   `{"content": …}` payloads split to fit Discord's own limit and never pings `@everyone`; multi-line alerts are
-  chunked at 30 lines with a `(part/total)` header). Gated by `notificationsEnabled`, failures land as `NOTIFY FAILED …`.
+  chunked at 30 lines with a `(part/total)` header). Imported-list bans/unbans stay out of that alert on purpose — they
+  are logged and counted per row, but a list re-banning up to `capPerCycle` IPs every cycle would bury the rule auto-bans
+  a human reads. Gated by `notificationsEnabled`, failures land as `NOTIFY FAILED …`.
   Run exactly one instance — port 8780 gives `EADDRINUSE` on a second bind; there is no
   Run-key startup entry in this edition.
 - Credentials are entered once in Settings (or seeded with `PERMABAN_USERNAME`/`PASSWORD`) and live encrypted for
   **this** user/machine key pair (`key.bin`).
 - The first cycle establishes a baseline: existing candidates are recorded silently (no notification storm), then
-  `initialized` is persisted.
+  `initialized` is persisted. Later cycles stay cheap on a big deployment: the alert listing is pulled incrementally
+  (`since_ts` + a watermark persisted in `state.json`), one `activeDecisions()` scan feeds both reconcile and the Banned
+  view, and a cycle snapshot carries only the newest 2000 ban rows — so numbers appear within seconds, not minutes.
 - Heights are √-scaled (`∝ √events`, normalized to the series max) and each bar's exact number is printed above it (no
   axis ticks): one huge day cannot swallow the small ones, neighbouring big days stay distinguishable, quiet days stay
   visible stubs on the axis. Top-scenario row labels drop the `crowdsecurity/` prefix; the tooltip keeps the full name.

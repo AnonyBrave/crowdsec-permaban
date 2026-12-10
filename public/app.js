@@ -308,7 +308,9 @@ function renderCycle(c) {
 
   $('statTotal').textContent = n0(c.totalEvents);
   $('statCandidates').textContent = c.candidates.length;
-  $('statBanned').textContent = c.banned.length;
+  // The exact total comes from the snapshot, not from the delivered rows: a big deployment sends only the newest page
+  // of bans (see core/pipeline.js) so one poll stays cheap no matter how many IPs are blocked.
+  $('statBanned').textContent = c.bannedTotal ?? c.banned.length;
   // Lifetime count (persisted in `state.json`, restored on load) as the card's number, this cycle underneath: a page
   // opened after quiet cycles shows what the app has issued over time, and reloads never wipe it.
   $('statIssuedTotal').textContent = c.autoBansTotal ?? c.autoBansIssued;
