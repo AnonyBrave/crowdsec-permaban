@@ -176,7 +176,9 @@ function wireSse(host = es) {   // ── hello: same snapshot, so a reconnect o
 
   // Mid-cycle progress frames: the server forwards every pipeline `progress(...)` call as one of these, so during a long
   // first import (or a big blocklist cycle) the Activity tab grows live and the status line says what is happening instead
-  // of sitting on "starting…". The full activity list still arrives with the next /api/state or `cycle` render.
+  // of sitting on "starting…". The full activity list still arrives with the next /api/state or `cycle` render. A page that
+  // connected mid-cycle also keeps its banner: an error from a previous attempt stays visible until a cycle frame replaces
+  // it, instead of being cleared line by line while the download is still running.
   host.addEventListener('progress', (e) => {
     const d = JSON.parse(e.data);
     lastActivity = [{ ...d, kind: 'sync' }, ...lastActivity].slice(0, 300);

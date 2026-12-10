@@ -27,6 +27,7 @@ html[data-theme="light"] {
   --warn-bg:#fef3c7; --warn-fg:#b45309;        /* amber tint           */
   --err-bg:#fee2e2;  --err-fg:#b91c1c;         /* red tint             */
   --shadow: 0 1px 2px 0 rgb(0 0 0 / .06);
+  --focus-ring:#0284c7;        /* same hue as --accent, but readable on white cards */
 }
 
 /* ── dark theme: deep navy page, slate cards (measured from the UI) ─── */
@@ -46,6 +47,7 @@ html[data-theme="dark"] {
   --warn-bg:rgba(245,158,11,.15); --warn-fg:#fbbf24;
   --err-bg:rgba(239,68,68,.15);  --err-fg:#f87171;
   --shadow: 0 1px 3px 0 rgb(2 6 23 / .6), inset 0 1px 0 0 rgb(255 255 255 / .04);
+  --focus-ring:#7dd3fc;        /* sky-300: the deep accent would vanish on navy */
 }
 
 * { box-sizing: border-box; }
@@ -56,6 +58,15 @@ body { background: var(--bg); color: var(--text); font-family: var(--font-sans);
        grid-template-areas: "side top" "side banner" "side main"; min-height: 100vh; }
 .hidden { display: none !important; }
 .mono, .p, #profileRaw, .log .line .ts, #formulaPreview, #gateSummary, .lastcard .mono, .sub span { font-family: var(--font-mono); }
+
+/* Keyboard focus: the nav rows and segments are buttons, so they need a visible ring in both themes. The sky fill of
+   --accent is too pale on white cards; --p600 holds contrast there while staying the same hue. */
+:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+/* The header's three controls share one height so their centred labels sit on a single line: the status pill, the master
+   toggle and the primary button would otherwise land 2-3 px apart (measured 36 / 31 / 33 at 1568px). */
+#status { min-height:36px; }
+label.switch.master { min-height:36px; }
 
 /* ── sidebar: brand block, pill nav items, footer controls (reference layout) ───── */
 #sidebar { grid-area: side; background: var(--side); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding-bottom: 8px; min-height: 0; }
@@ -75,11 +86,13 @@ body { background: var(--bg); color: var(--text); font-family: var(--font-sans);
 
 .side-foot { margin-top:auto; padding: 12px; display:flex; flex-direction:column; gap:12px; border-top:1px solid var(--line); }
 .seg3 { display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:4px; background:var(--soft); padding:4px; border-radius:var(--radius); }
+/* Theme switcher: the nav rule above sizes a full-width sidebar row, so the segments opt back in to compact, centred cells. */
 .seg3 button { flex:none; width:auto; justify-content:center; min-height:36px; padding:8px 6px; font-size:12px; gap:0; color:var(--muted); border-radius:.5rem; }
 .seg3 button svg { width:17px;height:17px; } .seg3 button span{ position:absolute; clip-path:inset(50%); height:1px; overflow:hidden; white-space:nowrap; }
-html[data-theme="light"] .seg3 button.active, html[data-theme="system-light"] .seg3 button.active { background:#fff; box-shadow: var(--shadow); color:var(--text); }
+/* Active segment: a translucent accent fill reads on the navy sidebar, but in light mode it would look like a selected
+   option already, so that theme swaps it for a raised white chip — the same card-on-gray pattern as everywhere else. */
 .seg3 button[aria-checked="true"], .seg3 button.on { background: rgba(2,132,197,.25); color:var(--accent); font-weight:600; }
-html[data-theme="light"] .seg3 button[aria-checked="true"] { background:#fff; box-shadow: var(--shadow); color: var(--text); }
+html[data-theme="light"] .seg3 button[aria-checked="true"], html[data-theme="light"] .seg3 button.on { background:#fff; box-shadow: var(--shadow); color: var(--text); }
 
 .lastcard { background: var(--soft); border-radius: var(--radius); padding: 12px; }
 .lastcard .lbl { margin:0; font-size:11px; text-transform:uppercase; letter-spacing:.06em; font-weight:700; color:var(--muted); }
@@ -120,7 +133,9 @@ section > * { margin-bottom:24px; }
 .chip.amber{background:rgba(245,158,11,.16);color:#fbbf24} .chip.red{background:rgba(239,68,68,.16);color:#ef4444} .chip.green{background:rgba(34,197,94,.15);color:#22c55e}
 html[data-theme="light"] .chip.sky{background:#e0f2fe;color:#0369a1} html[data-theme="light"] .chip.amber{background:#fef3c7;color:#b45309}
 .klab{margin:2px 0; font-size:12.5px; color:var(--muted); text-transform:none;}
-.big { margin:2px 0 4px; font-size:26px; font-weight:800; letter-spacing:-.03em; line-height:1.15; }
+/* Tabular figures keep the KPI counters steady between cycles: with proportional digits, 266 094 → 273 738 visibly jumps
+   width and the card twitches on every poll. */
+.big { margin:2px 0 4px; font-size:26px; font-weight:800; letter-spacing:-.03em; line-height:1.15; font-variant-numeric:tabular-nums; }
 .hint{margin-top:6px} .hint a{color:var(--accent)} .pdesc, p.hint, .hint.muted { margin:.4em 0 0; font-size:12px; color:var(--muted); line-height:1.35; }
 
 .charts { display:grid; gap:16px; grid-template-columns: repeat(auto-fit,minmax(300px,1fr)); align-items:start; }
@@ -170,7 +185,9 @@ td.num{ text-align:right; font-variant-numeric:tabular-nums;} th[data-numeric]{t
 .verdict.ban .tag.ban { background: var(--ban-bg,#b91c1c); } /* pill inherits row semantics below */
 html[data-theme=dark] .verdict.ban .tag.ban{ background:rgba(239,68,68,.20); color:#fca5a5;} html[data-theme=light] .verdict.ban .tag.ban{background:#fee2e2;color:#b91c1c}
 html[data-theme=dark] .tag.sug{ background:rgba(245,158,11,.16); color:#fcd34d;} html[data-theme=light] .tag.sug{background:#fef3c7;color:#b45309}
-.mini, .closebtn { padding:4px 10px; font-size:12.5px; border-radius:.4rem; background:transparent; }
+/* Row actions stay quiet — flat, no border to compete with the table hairlines — but keep the shared control height so
+   "Ban now" / "Unban" are as easy to hit as any button above them. */
+.mini, .closebtn { padding:7px 12px; font-size:13px; border-radius:.5rem; background:transparent; }
 button.mini:hover{ color:var(--accent); background:rgba(2,132,197,.1);} [data-unban]:hover,[data-ban]:hover{color:#ef4444;background:rgba(239,68,68,.09)}
 
 /* ── settings & blocklists cards (panel header strip + two-column grids) ───── */

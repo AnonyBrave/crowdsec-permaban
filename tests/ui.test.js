@@ -327,3 +327,20 @@ test('Ui_PagePaintsOnLoadFromStateAndSseHello', () => {
   assert.ok(/function loadState\(\)/.test(appjs) && /export \{[^}]*loadState/.test(appjs),
     'loadState must exist and be exported — tests/render.test.js runs the real load path under a DOM shim');
 });
+
+// The theme radiogroup is only half the feature: style.css has to paint whichever value app.js writes. A stale selector
+// (an old `data-theme="system-light"` spelling survived here) matched nothing, so the active segment stayed transparent and
+// switching themes looked dead in light mode. Every theme-qualified rule must name a value applyTheme can actually emit.
+test('Ui_ThemeSelectorsMatchTheAttributeApplyThemeWrites', () => {
+  const css = read(path.join(PUBLIC, 'style.css'));
+  const emitted = [...css.matchAll(/html\[data-theme="([^"]+)"\]/g)].map((m) => m[1]);
+  assert.ok(emitted.length > 0, 'no theme-qualified rule in style.css at all');
+  for (const v of new Set(emitted))
+    assert.ok(['light', 'dark'].includes(v), `style.css qualifies data-theme="${v}", which app.js never sets`);
+
+  // The radiogroup's selected state is aria-checked + .on, and both themes need a visible answer for it.
+  const seg = css.match(/\.seg3 button\[aria-checked="true"\][^{]*\{[^}]*\}/g) ?? [];
+  assert.ok(seg.some((r) => !r.includes('data-theme')), 'no theme-independent selected-segment rule');
+  assert.ok(seg.some((r) => r.includes('data-theme="light"') && r.includes('background:#fff')),
+    'the selected segment has no light-theme treatment');
+});
