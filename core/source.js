@@ -52,10 +52,8 @@ export class CrowdSecSource {
   // uses) — a poll after the first one transfers only what changed instead of re-downloading every alert: alerts older
   // than the lookback window can never gain events, so their ids are final once seen. A malformed/missing stamp falls
   // back to a full pull, and a failed page leaves the caller's watermark untouched — history is never advanced past data
-  // we did not receive.
-  // The returned watermarks let the caller skip work next poll; only `alerts` is used as one (see below).
-  // `progress(lines)` is an optional seam for a live first cycle: it reports every page fetched and both streams counted,
-  // so a browser watching SSE sees the download advance instead of waiting minutes for one silent snapshot.
+  // we did not receive. `progress(line)` is an optional seam: it reports every page fetched, so a browser watching SSE
+  // sees the download advance instead of waiting minutes through one silent snapshot.
   async fetchEvents(since, progress) {
     // The stamp is the newest `created_at` already held, pushed back one day: the API compares with `>=`, so a stamp set
     // exactly at that row would skip any alert created in the same second on the next poll. The overlap costs a handful
