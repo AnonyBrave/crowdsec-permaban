@@ -62,12 +62,11 @@ export class CrowdSecSource {
     const alertStart = Number.isFinite(parsed) ? new Date(Math.max(0, parsed - 86_400_000)).toISOString() : null;
 
     const alerts = await this.fetchPaged('/api/alerts', mapAlert, alertStart, progress);
-    // The decision listing is deliberately **not** windowed: `since_ts` filters on creation time, so a stamp could hide
-    // an old ban whose expiry just changed. Every active decision the Web UI reports must be seen, so this stream pays its
-    // full page cost each cycle. On this deployment that is ~1090 requests per poll (218k rows), and no range filter helps:
-    // `id_min`, `created_min` and `date_min` are all ignored by the Web UI build, and `sort[ts]` changes nothing — page 1
-    // stays newest-first regardless. So the cost is real but it is also what correctness demands here; a source whose
-    // listing does honour a watermark can window it, and this one does not.
+    // The decision listing is deliberately **not** windowed by `since_ts`: that filter reads creation time, so a stamp
+    // could hide an old ban whose expiry just changed. Every active decision the Web UI reports must be seen, so this stream
+    // pays its full page cost each cycle. On this deployment that is ~1090 requests per poll (218k rows), and no range filter
+    // helps: `id_min`, `created_min` and `date_min` are all ignored by the Web UI build, and `sort[ts]` changes nothing —
+    // page 1 stays newest-first regardless. So paging it whole is what correctness has demanded here so far.
     const decisions = await this.fetchPaged('/api/decisions?include_expired=true', mapDecision, null, progress);
 
     const newestOf = (rows) => {
