@@ -505,6 +505,28 @@ test('GenuineNewBan_StillPostsAndAlerts_WhenServerHasNoActiveDecision', async ()
   fs.rmSync(h.dir, { recursive: true, force: true });
 });
 
+// Discord emoji rule: a ban of 90 days or more is a permaban and carries 🔴; a shorter one — the few-hours/days
+// bans that come directly from CrowdSec — carries 🟠. The marker travels with the line, and blocklist bans stay
+// out of the webhook entirely (their own rule).
+test('BanAlertLines_CarryEmoji_FromTheBanDuration_Red90DaysPlus_OrangeShorter', async () => {
+  const short = harness(seeds(), { permanentDuration: '48h' }, async () => '', new Set());
+  await short.pipeline.runCycle();                        // baseline: posted, silent
+  short.store.removeAutoBan('1.2.3.4');
+  await short.pipeline.runCycle();
+  const shortIssued = short.notices.filter((n) => n.startsWith('PermaBan — auto-ban issued'));
+  assert.equal(shortIssued.length, 1);
+  assert.ok(shortIssued[0].includes('🟠 1.2.3.4'), `a 48h ban must carry 🟠: ${shortIssued[0]}`);
+  fs.rmSync(short.dir, { recursive: true, force: true });
+
+  const permanent = harness(seeds(), { permanentDuration: '2160h' }, async () => '', new Set());   // exactly 90 days
+  await permanent.pipeline.runCycle();
+  permanent.store.removeAutoBan('1.2.3.4');
+  await permanent.pipeline.runCycle();
+  const permIssued = permanent.notices.filter((n) => n.startsWith('PermaBan — auto-ban issued'));
+  assert.ok(permIssued[0].includes('🔴 1.2.3.4'), `a 90-day ban is a permaban and must carry 🔴: ${permIssued[0]}`);
+  fs.rmSync(permanent.dir, { recursive: true, force: true });
+});
+
 // The `progress is not defined` banner in the Web UI: the blocklist "unbans still due" line called a bare
 // `progress` identifier inside `syncBlocklist`, where no such binding exists — every cycle that hit the cap
 // during the removal pass threw a ReferenceError, killing the cycle and surfacing the raw message in the banner.

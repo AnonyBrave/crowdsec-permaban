@@ -6,6 +6,7 @@ import { SourceAuthException, SourceException } from './source.js';
 import { fetchBlocklist, parseBlocklist } from './blocklist.js';
 import { cleanBlockList } from './settings.js';
 import { NOTIFY_CHUNK_LINES } from './notify.js';
+import { banEmoji } from './format.js';
 
 const DASHBOARD_DAYS = 14;
 const DASHBOARD_TOP = 5;
@@ -329,7 +330,8 @@ export class Pipeline {
           if (ban.success) {
             this.store.recordAutoBan(c.ip, null, c.country, c.score, decision.reason);
             autoBannedNow.add(c.ip);
-            autoBanMessages.push(`${c.ip} — ${decision.reason} (${s.permanentDuration})`);
+            // The Discord marker: 🔴 permanent ban (90 days+), 🟠 shorter CrowdSec ban.
+            autoBanMessages.push(`${banEmoji(s.permanentDuration)} ${c.ip} — ${decision.reason} (${s.permanentDuration})`);
             this.log(`AUTO-BANNED ${c.ip} — ${decision.reason}`);
           } else {
             failureMessages.push(`${c.ip}: ${ban.message}`);
