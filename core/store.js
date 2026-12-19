@@ -130,7 +130,10 @@ export class EventStore {
       const stSince = st.since && typeof st.since === 'object' ? st.since : {};
       for (const stream of ['alerts', 'decisions']) {
         const at = stSince[stream];
-        if (typeof at === 'string' && Number.isFinite(Date.parse(at))) this.since[stream] = at;
+        // The decisions watermark is a numeric max decision ID (the incremental-fetch stop condition); alerts keep the
+        // ISO created_at stamp. Anything else (a string ID, junk) stays null → that stream does a full pull once.
+        if (stream === 'decisions') { if (Number.isFinite(at)) this.since[stream] = at; }
+        else if (typeof at === 'string' && Number.isFinite(Date.parse(at))) this.since[stream] = at;
       }
     } catch { /* no state yet */ }
 
@@ -484,10 +487,11 @@ function normalizeEvent(e, now) {
     kind: e.kind,
     country: e.country ?? '',
     scenario: e.scenario ?? '',
-    eventsCount: e.eventsCount ?? 0,
-    decisionType: e.decisionType ?? '',
-    decisionAction: e.decisionAction ?? '',
-    expired: !!e.expired,
+      eventsCount: e.eventsCount ?? 0,
+      decisionType: e.decisionType ?? '',
+      decisionAction: e.decisionAction ?? '',
+      duration: e.duration ?? '',
+      expired: !!e.expired,
     expiresAt: e.expiresAt ? isoDate(e.expiresAt, null) : null,   // non-ISO expiry → null, not a thrown Date
     origin: e.origin ?? '',
     rawJson: raw,

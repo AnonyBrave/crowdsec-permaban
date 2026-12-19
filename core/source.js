@@ -169,6 +169,7 @@ function mapDecision(d) {
     source: 'crowdsec', kind: 'decision', id: Number(d.id), ts: d.created_at ?? new Date().toISOString(),
     ip: String(d.value).trim(), country: normalizeCountry(detail.country), scenario: d.scenario ?? '',
     decisionType: detail.type ?? '', decisionAction: detail.action ?? '',
+    duration: detail.duration ?? '',
     expired: !!d.expired, expiresAt: detail.expiration ?? null, origin: detail.origin ?? '',
     rawJson: JSON.stringify(d),
   };

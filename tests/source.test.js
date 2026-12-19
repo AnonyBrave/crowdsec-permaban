@@ -156,3 +156,16 @@ test('SourceBanAndUnban_RoundTripAgainstTheMockWebUi', async () => {
 
   srv.close(); srv.closeAllConnections?.();
 });
+
+test('SourceFetchEvents_MapsDecisionDuration', async () => {
+  const decisions = [{
+    id: 7, value: '9.9.9.9', created_at: '2026-12-01T00:00:00.000Z', expired: false,
+    detail: { type: 'ban', action: 'ban', origin: 'crowdsec', duration: '4h' },
+  }];
+  const m = await mockUi({ decisions });
+  const pulled = await m.source.fetchEvents();
+  const mapped = pulled.items.find((e) => e.kind === 'decision' && e.id === 7);
+  assert.ok(mapped, 'the decision maps through');
+  assert.equal(mapped.duration, '4h');
+  m.close();
+});

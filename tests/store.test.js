@@ -330,6 +330,41 @@ test('Normalize_SurvivesGarbageDatesFromTheWebUiApi', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('DecisionDuration_RoundTripsThroughTheStore', () => {
+  const dir = tempDir();
+  const s = EventStore.open(dir);
+  s.upsertEvents([
+    { ...ban(210, '9.9.9.9', '2026-12-01T00:00:00.000Z'), duration: '4h' },
+    ban(211, '8.8.8.8', '2026-12-01T00:00:00.000Z'),
+  ]);
+  assert.equal(s.allEvents().find((e) => e.id === 210).duration, '4h');
+  assert.equal(s.allEvents().find((e) => e.id === 211).duration, '', 'a decision without a duration stores an empty string');
+  const again = EventStore.open(dir);
+  assert.equal(again.allEvents().find((e) => e.id === 210).duration, '4h');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Since_NumericDecisionWatermark_RoundTrips', () => {
+  const dir = tempDir();
+  const s = EventStore.open(dir);
+  s.since = { alerts: '2026-12-01T00:00:00.000Z', decisions: 129 };
+  s.persist();
+  const again = EventStore.open(dir);
+  assert.equal(again.since.decisions, 129, 'a numeric decisions watermark persists as a number');
+  assert.equal(again.since.alerts, '2026-12-01T00:00:00.000Z');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Since_GarbageDecisionWatermark_FallsBackToNull', () => {
+  const dir = tempDir();
+  const s = EventStore.open(dir);
+  s.since = { alerts: null, decisions: 'not-a-number' };
+  s.persist();
+  const again = EventStore.open(dir);
+  assert.equal(again.since.decisions, null, 'a non-numeric decisions watermark is rejected so the next cycle does a full pull');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 const SCORING = { recidivistBanThreshold: 3, aggressiveEventThreshold: 1000, aggressiveScenarioThreshold: 2,
   eventWeight: 1, scenarioWeight: 100, banWeight: 500 };
 
