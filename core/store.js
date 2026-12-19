@@ -88,6 +88,9 @@ export class EventStore {
     // History watermark per stream: how far the source pull covered each listing (`{alerts, decisions}`). Persisted so
     // a restart resumes the incremental pull instead of re-downloading hundreds of thousands of rows for nothing.
     this.since = { alerts: null, decisions: null };
+    // When the whole decision listing was last paged in full (ISO|null). The incremental pull rides the decision-ID
+    // watermark between full syncs; this stamp resumes the 24 h cadence across restarts (see pipeline.resyncDue).
+    this.lastFullDecisionSync = null;
   }
 
   get logPath() { return path.join(this.dir, 'events.ndjson'); }
@@ -140,6 +143,8 @@ export class EventStore {
         if (stream === 'decisions') { if (Number.isFinite(at)) this.since[stream] = at; }
         else if (typeof at === 'string' && Number.isFinite(Date.parse(at))) this.since[stream] = at;
       }
+      const dSync = st.decisionSync;
+      if (typeof dSync === 'string' && Number.isFinite(Date.parse(dSync))) this.lastFullDecisionSync = dSync;
     } catch { /* no state yet */ }
 
     // Re-apply the local deltas recorded by earlier launches.
@@ -211,6 +216,18 @@ export class EventStore {
     return marked;
   }
 
+  /// Mark one decision expired locally — used right after this app deletes it server-side (an unban), so the Banned
+  /// view drops it immediately instead of waiting for the next full liveness sync. Recorded in expiredOverrides, so a
+  /// restart keeps it expired; a no-op beyond the override set when the row was never ingested.
+  markDecisionExpired(id) {
+    if (this.readOnly) return false;
+    const n = Number(id);
+    this.expiredOverrides.add(n);
+    for (const e of this.events.values())
+      if (e.kind === 'decision' && Number(e.id) === n) e.expired = true;
+    return true;
+  }
+
   /// Records one permanent ban issued by this app — the pipeline's auto-ban and the UI Ban button both come here.
   /// The lifetime counter counts **issuances**: a new IP is +1, re-recording an IP already tracked (a refresh of its
   /// decision id) is not. Removing/external-unban (`removeAutoBan`) never decrements — bans issued stay counted.
@@ -263,6 +280,11 @@ export class EventStore {
   setListSync(url, iso) { if (!this.readOnly && url) this.listSyncs.set(url, iso); }
   listSyncAt(url) { return this.listSyncs.get(url) ?? null; }
 
+  /// The full decision-listing re-sync schedule: when the whole listing was last paged (ISO|null). The incremental pull
+  /// rides the decision-ID watermark between full syncs; a restart resumes the cadence from this stamp.
+  setDecisionSync(ts) { if (!this.readOnly) this.lastFullDecisionSync = ts ?? null; }
+  decisionSyncAt() { return this.lastFullDecisionSync ?? null; }
+
   blockTracked() { return [...this.blockBans.values()]; }
   /// One tracked list IP (undefined when no list owns it), with `sources` = which URLs currently own it. The pipeline reads
   /// entries directly — a 140k list must stay O(1) per lookup, never a scan of the tracked map.
@@ -288,6 +310,7 @@ export class EventStore {
         blockLists: [...this.listSyncs.entries()].map(([url, at]) => ({ url, at })).sort((a, b) => a.url.localeCompare(b.url)),
         blockBans: [...this.blockBans.values()],
         since: this.since,   // resume the incremental pull after a restart
+        decisionSync: this.lastFullDecisionSync,   // the 24 h full re-sync schedule survives a restart
       }, null, 2));
 
       if (compact) {

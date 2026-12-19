@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EventStore } from '../core/store.js';
-import { Pipeline } from '../core/pipeline.js';
+import { Pipeline, resyncDue } from '../core/pipeline.js';
 
 const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'perma-pipe-'));
 const settings = (over = {}) => ({
@@ -558,4 +558,77 @@ test('BlocklistUnbansOverCap_ReportsProgress_WithoutCrashingTheCycle', async () 
   assert.equal(h.store.blockEntry('9.9.9.1'), undefined);
 
   fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+// A source that answers like an incremental-capable one — `{ items, watermarks }` instead of a bare array — and records
+// the `since` it was asked with, so a test can assert the pipeline passed the numeric decisions watermark through.
+function incrementalSource(watermarks, items = []) {
+  const sinceReceived = [];
+  return {
+    sinceReceived,
+    async fetchEvents(since) { sinceReceived.push(since ? { ...since } : null); return { items: items.map((e) => ({ ...e })), watermarks }; },
+    async ban() { return { success: true, message: 'Decision added', ids: '1' }; },
+    async unban() { return { success: true, message: 'Decision removed', deleted: 1 }; },
+    async findActiveBan() { return false; },
+  };
+}
+
+test('ResyncDue_NoStampOrStaleIntervalIsDue', () => {
+  const now = Date.now();
+  assert.equal(resyncDue(null, now), true, 'no stamp yet → due (first full pull)');
+  assert.equal(resyncDue(new Date(now - 25 * 3600_000).toISOString(), now, 24 * 3600_000), true, '25h old → past the 24h cadence');
+  assert.equal(resyncDue(new Date(now - 1 * 3600_000).toISOString(), now, 24 * 3600_000), false, '1h old → within the cadence');
+});
+
+test('RunCycle_NoWatermarkFullPull_MarksInvisible_AndStampsSync', async () => {
+  const dir = tempDir();
+  const store = EventStore.open(dir);
+  const s = settings();
+  let markCalls = 0;
+  const origMark = store.markInvisibleDecisionsExpired.bind(store);
+  store.markInvisibleDecisionsExpired = (...a) => { markCalls++; return origMark(...a); };
+  const source = incrementalSource({ alerts: null, decisions: 42 });
+  const p = new Pipeline({ getSettings: () => s, store, source, log: () => {} });
+
+  await p.runCycle();
+
+  assert.equal(source.sinceReceived[0].decisions, null, 'no watermark held → the source is asked with decisions: null');
+  assert.equal(markCalls, 1, 'a full pull runs the liveness sync');
+  assert.equal(store.since.decisions, 42, 'the returned max decision id is adopted');
+  assert.ok(store.decisionSyncAt(), 'the full-sync stamp is set');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('RunCycle_WatermarkHeldAndNotDue_IsIncremental_NoMark', async () => {
+  const dir = tempDir();
+  const store = EventStore.open(dir);
+  store.since.decisions = 100;
+  const s = settings();
+  let markCalls = 0;
+  const origMark = store.markInvisibleDecisionsExpired.bind(store);
+  store.markInvisibleDecisionsExpired = (...a) => { markCalls++; return origMark(...a); };
+  const source = incrementalSource({ alerts: null, decisions: 100 });
+  const p = new Pipeline({ getSettings: () => s, store, source, log: () => {} });
+  store.setDecisionSync(new Date(Date.now() - 3600_000).toISOString());
+
+  await p.runCycle();
+
+  assert.equal(source.sinceReceived[0].decisions, 100, 'the held numeric watermark is passed through');
+  assert.equal(markCalls, 0, 'an incremental pull skips the liveness sync');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('RunCycle_FullPullAfterResync_AdvancesWatermarkToNewMaxId', async () => {
+  const dir = tempDir();
+  const store = EventStore.open(dir);
+  store.since.decisions = 50;
+  const s = settings();
+  const source = incrementalSource({ alerts: null, decisions: 200 });
+  const p = new Pipeline({ getSettings: () => s, store, source, log: () => {} });
+  store.setDecisionSync(new Date(Date.now() - 48 * 3600_000).toISOString());
+
+  await p.runCycle();
+
+  assert.equal(store.since.decisions, 200, 'the full pull adopts the new max decision id');
+  fs.rmSync(dir, { recursive: true, force: true });
 });

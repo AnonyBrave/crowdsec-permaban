@@ -243,6 +243,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readJson(req);
       const id = Number(body.decisionId ?? 0);
       const r = await source.unban(id);
+      if (r.success) pipeline.store.markDecisionExpired(id);   // gone server-side: drop it from the Banned view now, not at the next full liveness sync
       addActivity(r.success ? `Unbanned decision ${id} (${r.deleted} removed)` : `UNBAN FAILED ${id}: ${r.message}`,
         r.success ? 'info' : 'error');
       const cycle = await pipeline.pollOnce();

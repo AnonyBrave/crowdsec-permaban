@@ -14,6 +14,19 @@ const DASHBOARD_TOP = 5;
 // deployment with hundreds of thousands of bans costs the same as a small one.
 const SNAPSHOT_BANNED_ROWS = 2000;
 
+const FULL_SYNC_HOURS = 24;
+
+/// The incremental decision pull is cheap, but the Web UI's expiry/unban bookkeeping can drift between full reads, so
+/// the whole listing is re-paged on a cadence: `resyncDue` is true when there is no stamp yet (first run, or a store
+/// that predates this schedule) or the last full sync is at least `intervalMs` old. Pure and exported so the cadence
+/// is testable without a clock.
+export function resyncDue(lastFullIso, now, intervalMs = FULL_SYNC_HOURS * 3600000) {
+  if (!lastFullIso) return true;
+  const t = Date.parse(lastFullIso);
+  if (!Number.isFinite(t)) return true;
+  return now - t >= intervalMs;
+}
+
 export class Pipeline {
   /// getSettings: () => settings (live), store, source (ISource+IBanExecutor), log; `blockFetcher(url)` is the list-download seam
   /// (`fetchBlocklist` in production, a fixture in tests) so every blocklist flow stays offline.
@@ -237,21 +250,21 @@ export class Pipeline {
     const startedAt = Date.now();   // reported in the cycle's closing activity line (see the end of this method)
     const result = { at: new Date().toISOString(), eventsFetched: 0, newEvents: 0, totalEvents: 0, autoBansIssued: 0 };
 
-    // 1) Fetch + persist. The source is told what we already hold so a repeat poll only downloads new alerts; the
-    // decision listing is always re-read (a ban row changes when it expires), and its watermark is kept for sources
-    // that can window it. A failed pull leaves `since` untouched, so history is never advanced past data we lost.
-    // `progress` feeds the seam declared in the constructor: page counts while downloading, per-IP work while banning,
-    // so a long first cycle stays visibly alive instead of silent for minutes. Sources that ignore the extra argument
-    // (test fixtures, an older ISource) keep working.
+    // 1) Fetch + persist. The source is told what we already hold: alerts resume after the newest one, and decisions
+    // ride an incremental pull that stops at the max decision ID held, re-reading the whole listing only on a cadence
+    // (first run, or once the last full sync is older than FULL_SYNC_HOURS). A failed pull leaves `since` untouched, so
+    // history is never advanced past data we lost. `progress` feeds the seam declared in the constructor: page counts
+    // while downloading, per-IP work while banning, so a long first cycle stays visibly alive instead of silent for minutes.
+    const full = !Number.isFinite(this.since.decisions) || resyncDue(this.store?.decisionSyncAt?.(), Date.now());
     const progress = (line) => this.progress(line);
     let events = [];
     try {
-      const pulled = await this.source.fetchEvents(this.since, progress);
+      const pulled = await this.source.fetchEvents({ alerts: this.since.alerts, decisions: this.since.decisions }, progress);
       if (!Array.isArray(pulled) && pulled?.watermarks) {   // incremental-capable source: remember what it covered
-        for (const stream of ['alerts', 'decisions']) {
-          const w = pulled.watermarks[stream];
-          if (typeof w === 'string' && Number.isFinite(Date.parse(w))) this.since[stream] = w;
-        }
+        const wa = pulled.watermarks.alerts;
+        if (typeof wa === 'string' && Number.isFinite(Date.parse(wa))) this.since.alerts = wa;
+        const wd = pulled.watermarks.decisions;
+        if (Number.isFinite(wd)) this.since.decisions = wd;   // the decisions watermark is a numeric max ID now
       }
       if (this.store?.since) Object.assign(this.store.since, this.since);   // persisted with the cycle's state.json write
       events = Array.isArray(pulled) ? pulled : (pulled?.items ?? []);
@@ -267,6 +280,7 @@ export class Pipeline {
       throw e;
     }
 
+    if (full && this.store?.setDecisionSync) this.store.setDecisionSync(new Date().toISOString());
     this.store.purgeOlderThan(new Date(Date.now() - Math.max(1, s.historyRetentionDays) * 86400000));
     result.totalEvents = this.store.totalEvents();
 
@@ -274,10 +288,13 @@ export class Pipeline {
     // The id set is built from every decision row this cycle fetched — the decision stream is always re-read in full (see
     // core/source.js), so nothing that could have gone missing is skipped — and `lookbackStart` restricts the comparison
     // to the same window the Web UI reports. Keeps the Banned view accurate after an unban.
-    const liveDecisionIds = events.filter((e) => e.kind === 'decision').map((e) => Number(e.id));
-    const lookbackStart = new Date(Date.now() - Math.max(1, s.webUiLookbackHours ?? 168) * 3600000);
-    const marked = this.store.markInvisibleDecisionsExpired(liveDecisionIds, lookbackStart);
-    if (marked > 0) this.log(`Marked ${marked} decision(s) expired (no longer listed by the Web UI).`);
+    let marked = 0;
+    if (full) {
+      const liveDecisionIds = events.filter((e) => e.kind === 'decision').map((e) => Number(e.id));
+      const lookbackStart = new Date(Date.now() - Math.max(1, s.webUiLookbackHours ?? 168) * 3600000);
+      marked = this.store.markInvisibleDecisionsExpired(liveDecisionIds, lookbackStart);
+      if (marked > 0) this.log(`Marked ${marked} decision(s) expired (no longer listed by the Web UI).`);
+    }
 
     // 1.6) Imported blocklist — after the liveness sync so `activeDecisions()` is current for unban-by-id lookups,
     // before scoring so list-banned IPs leave the candidate pool with `currentlyBanned`.
