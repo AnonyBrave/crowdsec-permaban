@@ -167,7 +167,7 @@ export class Pipeline {
       result.blocklistUnbanned = unbannedAll.length;
       result.blocklistTracked = this.store.blocklistSnapshot().tracked;   // after bans/removals, what the lists own now
       if (unbansSkipped > 0)
-        progress(`Blocklist unbans: ${unbansSkipped} IP(s) still due but over this cycle's cap — they stay tracked and continue next cycle.`);
+        this.progress(`Blocklist unbans: ${unbansSkipped} IP(s) still due but over this cycle's cap — they stay tracked and continue next cycle.`);
     }
 
     result.blocklistSkip = successCount > 0 ? null : (anyFetchFailed ? 'fetch failed' : 'not due');
@@ -310,18 +310,31 @@ export class Pipeline {
       const decision = evaluate(c, s);
 
       if (decision.action === Action.AutoBan && !autoBannedByStore.has(c.ip) && !c.currentlyBanned) {
-        const reason = `${s.banReasonPrefix}: ${decision.reason}`;
-        progress(`Auto-banning candidate ${c.ip} — ${decision.reason}`);
-        const ban = await this.source.ban(c.ip, s.permanentDuration, reason, s.banScenario);
-
-        if (ban.success) {
+        // The store’s decision view is incomplete (the listing is capped) and the server silently dedups a repeat
+        // POST — so ask the server before posting. An IP it already holds an active ban for is adopted, not
+        // re-banned: no pointless POST and, above all, no "auto-ban issued" alert for a ban this app did not
+        // create. A source without the check (test fixtures, older builds) answers "unknown" and keeps the old flow.
+        const alreadyBanned = typeof this.source.findActiveBan === 'function'
+          ? await this.source.findActiveBan(c.ip)
+          : false;
+        if (alreadyBanned === true) {
           this.store.recordAutoBan(c.ip, null, c.country, c.score, decision.reason);
           autoBannedNow.add(c.ip);
-          autoBanMessages.push(`${c.ip} — ${decision.reason} (${s.permanentDuration})`);
-          this.log(`AUTO-BANNED ${c.ip} — ${decision.reason}`);
+          this.log(`AUTO-BAN ADOPTED ${c.ip} — the server already holds an active decision (${decision.reason}); no POST issued, no alert sent.`);
         } else {
-          failureMessages.push(`${c.ip}: ${ban.message}`);
-          this.log(`AUTO-BAN FAILED ${c.ip}: ${ban.message}`);
+          const reason = `${s.banReasonPrefix}: ${decision.reason}`;
+          progress(`Auto-banning candidate ${c.ip} — ${decision.reason}`);
+          const ban = await this.source.ban(c.ip, s.permanentDuration, reason, s.banScenario);
+
+          if (ban.success) {
+            this.store.recordAutoBan(c.ip, null, c.country, c.score, decision.reason);
+            autoBannedNow.add(c.ip);
+            autoBanMessages.push(`${c.ip} — ${decision.reason} (${s.permanentDuration})`);
+            this.log(`AUTO-BANNED ${c.ip} — ${decision.reason}`);
+          } else {
+            failureMessages.push(`${c.ip}: ${ban.message}`);
+            this.log(`AUTO-BAN FAILED ${c.ip}: ${ban.message}`);
+          }
         }
       }
 

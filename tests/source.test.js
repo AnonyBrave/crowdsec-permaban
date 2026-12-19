@@ -8,7 +8,7 @@ import { CrowdSecSource } from '../core/source.js';
 
 /// A mock Web UI that answers paging exactly like the real one (`page`/`page_size`, `pagination.total_pages`) and honours
 /// `since_ts` as a `created_at >= value` filter. Every request it received is recorded so tests can count pages.
-async function mockUi({ alerts = [], decisions = [] } = {}) {
+async function mockUi({ alerts = [], decisions = [], ignoreIp = false } = {}) {
   const hits = [];
   const srv = http.createServer((req, res) => {
     hits.push(req.url);
@@ -22,7 +22,12 @@ async function mockUi({ alerts = [], decisions = [] } = {}) {
     const size = Number(u.searchParams.get('page_size') ?? 200);
 
     const stream = u.pathname === '/api/alerts' ? alerts : decisions;
-    const rows = since ? stream.filter((r) => String(r.created_at) >= since) : stream;
+    // The real Web UI honours `ip=` (one of the few filters this build does not ignore) — the `findActiveBan`
+    // tests rely on it; `ignoreIp` simulates an older build that silently ignores the parameter, so the honest
+    // answer for such a server is "unknown" (null), never a wrong "no".
+    const ipFilter = u.searchParams.get('ip');
+    let rows = since ? stream.filter((r) => String(r.created_at) >= since) : stream;
+    if (ipFilter && !ignoreIp) rows = rows.filter((r) => String(r.value ?? r.source?.ip ?? '') === ipFilter);
     const slice = rows.slice((page - 1) * size, page * size);
     const doc = { pagination: { page, page_size: size, total_items: rows.length, total_pages: Math.max(1, Math.ceil(rows.length / size)) }, data: slice };
     res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
@@ -62,6 +67,24 @@ test('SourceFetchEvents_PagesEveryListing_AndReportsWatermarks', async () => {
   assert.match(lines[3], /^Fetching \/api\/decisions: page 1\/1, 30 row\(s\) so far\.$/);
 
   m.close();
+});
+
+test('SourceFindActiveBan_AskedByIp_ActiveExpiredUnbanAndIgnoredFilter', async () => {
+  // The pipeline asks the server directly before re-posting a ban, because the polled decision listing is capped
+  // and an old active decision can live on the server forever without entering the store. Four answers matter:
+  // active ban → true; expired/unban/no rows → false; an older build that ignores `ip=` → null ("unknown").
+  const ban = (id, over = {}) => ({ id, value: '10.0.0.5', created_at: '2026-12-01T10:00:00.000Z', expired: false, detail: { type: 'ban', action: 'ban', origin: 'crowdsec' }, ...over });
+  // `finally` closes the mock even when the assertion fails — an unclosed server would hang the suite instead.
+  const answer = async (opts, ip) => {
+    const m = await mockUi(opts);
+    try { return await m.source.findActiveBan(ip); } finally { m.close(); }
+  };
+
+  assert.equal(await answer({ decisions: [ban(1)] }, '10.0.0.5'), true);
+  assert.equal(await answer({ decisions: [ban(1, { expired: true })] }, '10.0.0.5'), false);          // expired ban
+  assert.equal(await answer({ decisions: [ban(1, { detail: { type: 'ban', action: 'unban', origin: 'crowdsec' } })] }, '10.0.0.5'), false);   // unban is not a ban
+  assert.equal(await answer({ decisions: [] }, '10.0.0.5'), false);                                    // no decision at all
+  assert.equal(await answer({ ignoreIp: true, decisions: [ban(1), { id: 2, value: '10.9.9.9', created_at: '2026-12-01T11:00:00.000Z', expired: false, detail: { type: 'ban', action: 'ban', origin: 'crowdsec' } }] }, '10.0.0.5'), null);   // filter ignored → unknown
 });
 
 test('SourceFetchEvents_IncrementalPollSkipsAlertsItAlreadyHolds', async () => {

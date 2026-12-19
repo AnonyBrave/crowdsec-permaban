@@ -128,6 +128,28 @@ export class CrowdSecSource {
     } catch { /* ignore */ }
     return { success: true, message: 'Decision removed', deleted };
   }
+
+  /// Server-side ground truth for one IP: does the server currently hold an active ban decision for it? The polled
+  /// decision listing is capped (`MAX_PAGES`), so an old active decision can live on the server forever without ever
+  /// entering the store — and the Web UI silently dedups a repeat POST for an IP it already has banned, so a "success"
+  /// answer does not prove a new ban was created. This asks directly; `?ip=` is one of the few filters this Web UI
+  /// build honours. Returns true/false, or null when the answer is unreliable (an older build ignoring the filter, an
+  /// HTTP failure, an unparsable body) so callers keep their previous behaviour instead of acting on a wrong "no".
+  async findActiveBan(ip) {
+    try {
+      const r = await this.request('GET', `/api/decisions?include_expired=true&ip=${encodeURIComponent(ip)}&page=1&page_size=${PAGE_SIZE}`);
+      if (r.status >= 400) return null;
+      const doc = JSON.parse(r.text);
+      const rows = Array.isArray(doc?.data) ? doc.data : [];
+      if (rows.length === 0) return false;                    // the filter worked and this IP has no decision at all
+      const want = String(ip).trim();
+      if (rows.some((d) => String(d?.value ?? '').trim() !== want)) return null;   // the filter was ignored: unknown
+      return rows.some((d) => {
+        const detail = d?.detail ?? {};
+        return !d.expired && (detail.type ?? '') === 'ban' && (detail.action ?? '') !== 'unban';
+      });
+    } catch { return null; }
+  }
 }
 
 function mapAlert(a) {

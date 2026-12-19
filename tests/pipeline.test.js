@@ -25,7 +25,10 @@ const alert = (id, ip, eventsCount, scenario, ts, country) =>
 const banDecision = (id, ip, ts, { expired = false, country = '' } = {}) =>
   ({ source: 'crowdsec', kind: 'decision', id, ip, ts, decisionType: 'ban', decisionAction: 'ban', expired, country });
 
-function mockSource(events) {
+// `serverBans` is the server-side ground truth for the pre-POST adoption check (`findActiveBan` in core/source.js):
+// the IPs the Web UI currently holds an active ban for. Tests seed it to reproduce a deployment where the polled
+// decision listing never shows a decision the server actually has (capped listing + silent dedup of a repeat POST).
+function mockSource(events, serverBans = new Set()) {
   const calls = [];
   return {
     calls,
@@ -33,18 +36,19 @@ function mockSource(events) {
     async fetchEvents() { return events.map((e) => ({ ...e })); },
     async ban(ip, duration, reason, scenario) { calls.push({ ip, duration, reason, scenario }); return { success: true, message: 'Decision added', ids: '1' }; },
     async unban(id) { calls.push({ unban: id }); return { success: true, message: 'Decision removed', deleted: 1 }; },
+    async findActiveBan(ip) { return serverBans.has(ip); },
   };
 }
 
 // `fetcher` is the imported-list seam (async url → list text); when it throws, the pipeline logs and keeps its state.
 // `progress` collects the pipeline's mid-cycle progress lines (the SSE `progress` frames in production) so a test can
 // watch a long cycle's phases instead of only its end result.
-function harness(initialEvents, over = {}, fetcher = async () => '') {
+function harness(initialEvents, over = {}, fetcher = async () => '', serverBans = new Set()) {
   const dir = tempDir();
   const store = EventStore.open(dir);
   const s = settings(over);
   const logs = [], notices = [], progress = [];
-  const source = mockSource(initialEvents);
+  const source = mockSource(initialEvents, serverBans);
   const p = new Pipeline({ getSettings: () => s, store, source, log: (l) => logs.push(l), blockFetcher: fetcher });
   p.notifier = (title, body) => notices.push(`${title}: ${body}`);
   p.onProgress = (line) => progress.push(line);
@@ -448,6 +452,88 @@ test('ProgressLines_ReportEachFetchedPage_AndTheCycleDuration', async () => {
   // Progress lines are also ordinary activity lines: `progress()` logs them, so an SSE-less user still sees them.
   assert.ok(h.logs.some((l) => l === last), 'the same line lands in the activity log');
   assert.equal(r.autoBansIssued, 1);
+
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+// ── server-side ground truth for auto-bans (the live Discord flood): the deployment's decision listing is capped, so
+// an old active decision lives on the server forever without entering the store, and the Web UI silently dedups a
+// repeat POST — the store says "not banned" cycle after cycle while the server holds the ban. The old code re-POSTed
+// and re-announced "auto-ban issued" on alternate cycles, forever; the fix asks the server before posting and adopts.
+test('ServerAlreadyHoldsTheBan_AdoptsIt_WithoutRePostingOrAlerting', async () => {
+  const serverBans = new Set(['45.148.10.80']);
+  const h = harness(seeds('45.148.10.80'), {}, async () => '', serverBans);
+
+  const r1 = await h.pipeline.runCycle();                 // baseline cycle: the server already holds the ban
+  assert.equal(h.source.calls.length, 0);                 // adopted, never posted
+  assert.ok(h.store.isAutoBanned('45.148.10.80'));        // the "by app" flag is adopted so the guard keeps working
+  assert.equal(r1.autoBansIssued, 0);
+  assert.ok(h.logs.some((l) => l.includes('AUTO-BAN ADOPTED 45.148.10.80')));
+
+  // Cycle after cycle the store still holds no decision row for the IP, so it re-enters the candidate list —
+  // but nothing is posted and nothing reaches the webhook any more.
+  h.source.setEvents([
+    alert(1, '45.148.10.80', 50, 'ssh-bf', '2026-11-05T09:00:00.000Z', 'US'),
+    alert(2, '45.148.10.80', 1, 'http-bf', new Date().toISOString(), 'US'),
+    banDecision(11, '45.148.10.80', '2026-11-03T09:00:00.000Z', { expired: true }),
+    banDecision(12, '45.148.10.80', '2026-11-02T09:00:00.000Z', { expired: true }),
+    banDecision(13, '45.148.10.80', '2026-11-01T09:00:00.000Z', { expired: true }),
+  ]);
+  await h.pipeline.runCycle();
+  await h.pipeline.runCycle();
+  assert.equal(h.source.calls.length, 0);
+  assert.deepEqual(h.notices.filter((n) => n.startsWith('PermaBan — auto-ban issued')), []);
+  assert.deepEqual(h.notices.filter((n) => n.startsWith('PermaBan — new candidate(s)')), []);
+
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('GenuineNewBan_StillPostsAndAlerts_WhenServerHasNoActiveDecision', async () => {
+  // The adoption check only silences bans the server already holds: with nothing live on the server, a new ban
+  // episode (flag cleared, no active decision anywhere) must still be posted and announced.
+  const h = harness(seeds(), {}, async () => '', new Set());
+
+  await h.pipeline.runCycle();                            // baseline: posted, silent
+  assert.equal(h.source.calls.length, 1);
+
+  h.store.removeAutoBan('1.2.3.4');                      // the previous episode is over
+  const r2 = await h.pipeline.runCycle();
+  assert.equal(h.source.calls.length, 2);
+  assert.equal(r2.autoBansIssued, 1);
+  assert.ok(h.notices.some((n) => n.startsWith('PermaBan — auto-ban issued')));
+
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+// The `progress is not defined` banner in the Web UI: the blocklist "unbans still due" line called a bare
+// `progress` identifier inside `syncBlocklist`, where no such binding exists — every cycle that hit the cap
+// during the removal pass threw a ReferenceError, killing the cycle and surfacing the raw message in the banner.
+test('BlocklistUnbansOverCap_ReportsProgress_WithoutCrashingTheCycle', async () => {
+  const URL_A = 'https://example.test/list';
+  let fetches = 0;
+  const h = harness([], listSettings({ capPerCycle: 1, unbanMinutes: 0 }), async () => {
+    fetches++;
+    return fetches === 1 ? '9.9.9.1' : '9.9.9.2';        // cycle 1 bans 9.9.9.1; cycle 2: a new IP arrives, 9.9.9.1 is gone
+  });
+
+  const r1 = await h.pipeline.runCycle();
+  assert.equal(r1.blocklistAdded, 1);
+
+  h.store.setListSync(URL_A, '2020-01-01T00:00:00.000Z');
+  // Cycle 2: the cap pays for 9.9.9.2's ban; 9.9.9.1's unban is due but no URL has cap left — the "still due"
+  // line must go through the pipeline's own seam instead of throwing.
+  const r2 = await h.pipeline.runCycle();
+  assert.equal(r2.blocklistUnbanned, 0);
+  assert.ok(h.store.blockEntry('9.9.9.1'));              // stays tracked; the unban continues next cycle
+  assert.ok(h.progress.some((l) => l.includes('still due but over this cycle')));
+  assert.ok(h.logs.some((l) => l.includes('still due but over this cycle')));
+
+  // Next cycle finishes it: a fresh cap pays for the unban by the decision id live in the store.
+  h.store.setListSync(URL_A, '2020-01-01T00:00:00.000Z');
+  h.source.setEvents([banDecision(500, '9.9.9.1', new Date().toISOString())]);
+  const r3 = await h.pipeline.runCycle();
+  assert.ok(h.source.calls.some((c) => c.unban === 500));
+  assert.equal(h.store.blockEntry('9.9.9.1'), undefined);
 
   fs.rmSync(h.dir, { recursive: true, force: true });
 });
