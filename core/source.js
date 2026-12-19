@@ -62,19 +62,17 @@ export class CrowdSecSource {
     const alertStart = Number.isFinite(parsed) ? new Date(Math.max(0, parsed - 86_400_000)).toISOString() : null;
 
     const alerts = await this.fetchPaged('/api/alerts', mapAlert, alertStart, progress);
-    // The decision listing is deliberately **not** windowed by `since_ts`: that filter reads creation time, so a stamp
-    // could hide an old ban whose expiry just changed. Every active decision the Web UI reports must be seen, so this stream
-    // pays its full page cost each cycle. On this deployment that is ~1090 requests per poll (218k rows), and no range filter
-    // helps: `id_min`, `created_min` and `date_min` are all ignored by the Web UI build, and `sort[ts]` changes nothing —
-    // page 1 stays newest-first regardless. So paging it whole is what correctness has demanded here so far.
-    const decisions = await this.fetchPaged('/api/decisions?include_expired=true', mapDecision, null, progress);
+    // Decisions are incremental now: the listing ignores every range filter, but it pages newest-first with strictly
+    // monotonic IDs, so the max ID already held is a safe stop condition — walk pages until one lands entirely at or
+    // below it. A null/invalid watermark (first run, corrupt state) does one full pull, then advances. See fetchDecisions.
+    const { rows: decisions, maxId: decisionsMax } = await this.fetchDecisions(since?.decisions, progress);
 
     const newestOf = (rows) => {
       let max = null;
       for (const r of rows) if ((r.ts ?? '') > (max ?? '')) max = r.ts;   // ISO-8601 UTC compares as text
       return max;
     };
-    return { items: [...alerts, ...decisions], watermarks: { alerts: newestOf(alerts), decisions: newestOf(decisions) } };
+    return { items: [...alerts, ...decisions], watermarks: { alerts: newestOf(alerts), decisions: decisionsMax } };
   }
 
   async fetchPaged(path, map, sinceTs, progress) {
@@ -101,6 +99,41 @@ export class CrowdSecSource {
       if (page >= totalPages) break;
     }
     return results;
+  }
+
+  /// Incremental decision pull with an ID-watermark early stop. `/api/decisions` ignores `since_ts`, `id_min`,
+  /// `created_min` and `date_min`, but it pages newest-first with strictly monotonic IDs, so the largest ID already
+  /// held bounds the work: keep walking pages, collecting rows with `id > watermark`, and stop the moment a page's
+  /// smallest ID is at or below the watermark — everything after it is older and already stored. A null/invalid
+  /// watermark (first launch, corrupt state) pages the whole listing once. Returns `{ rows, maxId }`: the new rows and
+  /// the max ID seen, which becomes the next watermark (`null` only when the listing holds nothing).
+  async fetchDecisions(watermark, progress) {
+    const hasWatermark = Number.isFinite(watermark);
+    const rows = [];
+    let maxId = hasWatermark ? watermark : null;
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const r = await this.request('GET', `/api/decisions?include_expired=true&page=${page}&page_size=${PAGE_SIZE}`);
+      if (r.status === 401) throw new SourceAuthException('Authentication failed (HTTP 401). Check the nginx username/password.');
+      if (r.status >= 400) throw new SourceException(`HTTP ${r.status} from ${r.url}: ${truncate(r.text, 300)}`);
+
+      let doc;
+      try { doc = JSON.parse(r.text); } catch { break; }
+      const totalPages = doc?.pagination?.total_pages > 0 ? doc.pagination.total_pages : page;
+      if (!Array.isArray(doc?.data)) break;
+
+      let pageMinId = Infinity;
+      for (const item of doc.data) {
+        const evt = mapDecision(item);
+        if (!evt) continue;
+        if (evt.id < pageMinId) pageMinId = evt.id;
+        if (maxId === null || evt.id > maxId) maxId = evt.id;
+        if (!hasWatermark || evt.id > watermark) rows.push(evt);
+      }
+      if (progress) progress(`Fetching /api/decisions: page ${page}/${totalPages}, ${rows.length} row(s) so far.`);
+      if (page >= totalPages) break;
+      if (hasWatermark && pageMinId <= watermark) break;   // this page dipped to/below the watermark; older pages are all held
+    }
+    return { rows, maxId };
   }
 
   async ban(ip, duration, reason, scenario) {

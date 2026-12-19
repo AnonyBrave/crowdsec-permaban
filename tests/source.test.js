@@ -51,10 +51,10 @@ test('SourceFetchEvents_PagesEveryListing_AndReportsWatermarks', async () => {
   const pulled = await m.source.fetchEvents(undefined, (l) => lines.push(l));
   assert.equal(pulled.items.length, alerts.length + decisions.length);   // every row mapped, both streams merged
   assert.deepEqual(Object.keys(pulled.watermarks).sort(), ['alerts', 'decisions']);
-  // Watermarks are the newest `created_at` of each stream — what the next poll will ask for. (Alerts run 00–08 h,
-  // decisions 10–16 h in this fixture.)
+  // The alerts watermark is the newest `created_at`; the decisions watermark is now the max decision ID (the
+  // incremental stop bound), not a timestamp. (Alerts run 00–08 h; decision ids 100..129 in this fixture.)
   assert.equal(pulled.watermarks.alerts, '2026-11-05T08:00:00.000Z');
-  assert.equal(pulled.watermarks.decisions, '2026-11-05T16:00:00.000Z');
+  assert.equal(pulled.watermarks.decisions, 129);
 
   // Paging: 450 alerts at the API's own 200-row cap is three pages, 30 decisions is one.
   assert.equal(m.hits.filter((h) => h.startsWith('/api/alerts')).length, 3);
@@ -105,9 +105,9 @@ test('SourceFetchEvents_IncrementalPollSkipsAlertsItAlreadyHolds', async () => {
   assert.match(alertHits[0], /since_ts=/);
   assert.ok(second.items.filter((e) => e.kind === 'alert').length <= 200, 'overlap must stay inside one page');
 
-  // Decisions are re-read in full every cycle: a ban row changes when it expires, and `since_ts` filters creation time
-  // only, so the listing cannot be windowed that way.
-  assert.equal(second.items.filter((e) => e.kind === 'decision').length, decisions.length);
+  // Decisions are incremental now: the held watermark (129) bounds the pull and nothing newer exists, so the second
+  // poll returns zero new decision rows. Expiry changes are reconciled locally, not by re-reading the listing.
+  assert.equal(second.items.filter((e) => e.kind === 'decision').length, 0);
 
   // A new alert after the stamp does land next poll — the watermark advances, nothing is lost in between. Counting it
   // means resetting the fixture's overlap: only rows newer than the previous newest alert are genuinely new.
@@ -167,5 +167,48 @@ test('SourceFetchEvents_MapsDecisionDuration', async () => {
   const mapped = pulled.items.find((e) => e.kind === 'decision' && e.id === 7);
   assert.ok(mapped, 'the decision maps through');
   assert.equal(mapped.duration, '4h');
+  m.close();
+});
+
+test('SourceFetchDecisions_PartialIncrementalStopsAtWatermark', async () => {
+  // 500 decisions ids 1..500 served newest-first (page 1 = newest), the real Web UI's order. Watermark 50 holds ids
+  // 1..50, so ids 51..500 are new: three pages, stopping once a page dips to/below 50.
+  const decisions = Array.from({ length: 500 }, (_, i) => decision(500 - i, '2026-12-01T00:00:00.000Z'));
+  const m = await mockUi({ decisions });
+  const pulled = await m.source.fetchEvents({ decisions: 50 });
+  const fresh = pulled.items.filter((e) => e.kind === 'decision');
+  assert.equal(fresh.length, 450);
+  assert.ok(fresh.every((e) => e.id > 50 && e.id <= 500));
+  assert.equal(pulled.watermarks.decisions, 500);
+  assert.equal(m.hits.filter((h) => h.startsWith('/api/decisions')).length, 3);
+  m.close();
+});
+
+test('SourceFetchDecisions_NothingNewHoldsTheWatermark', async () => {
+  const decisions = Array.from({ length: 500 }, (_, i) => decision(500 - i, '2026-12-01T00:00:00.000Z'));
+  const m = await mockUi({ decisions });
+  const pulled = await m.source.fetchEvents({ decisions: 500 });
+  assert.equal(pulled.items.filter((e) => e.kind === 'decision').length, 0);
+  assert.equal(pulled.watermarks.decisions, 500, 'the held max ID is kept, not reset');
+  assert.equal(m.hits.filter((h) => h.startsWith('/api/decisions')).length, 1, 'a single page is enough to prove nothing is new');
+  m.close();
+});
+
+test('SourceFetchDecisions_FullPullWithoutWatermark', async () => {
+  const decisions = Array.from({ length: 500 }, (_, i) => decision(500 - i, '2026-12-01T00:00:00.000Z'));
+  const m = await mockUi({ decisions });
+  const pulled = await m.source.fetchEvents(undefined);
+  assert.equal(pulled.items.filter((e) => e.kind === 'decision').length, 500);
+  assert.equal(pulled.watermarks.decisions, 500);
+  assert.equal(m.hits.filter((h) => h.startsWith('/api/decisions')).length, 3);
+  m.close();
+});
+
+test('SourceFetchDecisions_GarbageWatermarkFallsBackToFullPull', async () => {
+  const decisions = Array.from({ length: 500 }, (_, i) => decision(500 - i, '2026-12-01T00:00:00.000Z'));
+  const m = await mockUi({ decisions });
+  const pulled = await m.source.fetchEvents({ decisions: 'not-a-number' });
+  assert.equal(pulled.items.filter((e) => e.kind === 'decision').length, 500);
+  assert.equal(pulled.watermarks.decisions, 500);
   m.close();
 });
