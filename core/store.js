@@ -30,6 +30,11 @@ const KEY = (e) => `${e.source}:${e.kind}:${e.id}`;
 /// Full rewrite threshold: append-only log + small overlay files, compacted when either grows large.
 const COMPACT_LINES = 20000;
 
+/// A decision counts as gone once its expiry has passed, even while the server still reports `expired: false`:
+/// the Web UI only flips that flag on its own sweep, so between sweeps a past `expiresAt` is the honest signal.
+/// Query-time only — stored rows are never mutated, so a row that later gains a real expiry is re-evaluated fresh.
+const isEffectivelyExpired = (e, now) => e.expired || (e.expiresAt != null && Date.parse(e.expiresAt) <= now);
+
 export class EventStore {
   /// Opens the store for writing, with the same fallback order as AppOrchestrator.OpenStore:
   /// read-write primary → read-only on the real history (this launch writes nothing) → scratch folder.
@@ -390,11 +395,12 @@ export class EventStore {
 
   /// Active ban decisions, most recent first, joined with the auto-ban marker.
   activeDecisions() {
+    const now = Date.now();
     const list = [];
     for (const e of this.events.values()) {
       if (e.kind !== 'decision' || e.decisionType !== 'ban') continue;
       if ((e.decisionAction ?? '') === 'unban') continue;
-      if (e.expired) continue;
+      if (isEffectivelyExpired(e, now)) continue;
       list.push({
         id: Number(e.id), ip: e.ip, scenario: e.scenario ?? '', country: e.country ?? '',
         createdAt: e.ts, expiresAt: e.expiresAt ?? null, origin: e.origin ?? '',
@@ -434,12 +440,13 @@ export class EventStore {
   }
 
   topCountries(n) {
+    const now = Date.now();
     const by = new Map();   // country -> {events, bannedIps:Set}
     for (const e of this.events.values()) {
       if (!e.country) continue;
       const cur = by.get(e.country) ?? { events: 0, bans: new Set() };
       if (e.kind === 'alert') cur.events += e.eventsCount ?? 0;
-      if (e.kind === 'decision' && e.decisionType === 'ban' && (e.decisionAction ?? '') !== 'unban' && !e.expired) cur.bans.add(e.ip);
+      if (e.kind === 'decision' && e.decisionType === 'ban' && (e.decisionAction ?? '') !== 'unban' && !isEffectivelyExpired(e, now)) cur.bans.add(e.ip);
       by.set(e.country, cur);
     }
     return [...by.entries()].map(([name, v]) => ({ name, events: v.events, bans: v.bans.size }))

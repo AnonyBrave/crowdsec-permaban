@@ -365,6 +365,35 @@ test('Since_GarbageDecisionWatermark_FallsBackToNull', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('ActiveDecisions_TreatPastExpiryAsExpired', () => {
+  const dir = tempDir();
+  const s = EventStore.open(dir);
+  const now = Date.now();
+  const past = new Date(now - 3600_000).toISOString();    // an hour ago
+  const future = new Date(now + 3600_000).toISOString();  // an hour from now
+  s.upsertEvents([
+    { ...ban(301, '5.5.5.5', past, { expired: false }), expiresAt: past },
+    { ...ban(302, '6.6.6.6', new Date().toISOString(), { expired: false }), expiresAt: future },
+    ban(303, '7.7.7.7', new Date().toISOString(), { expired: true }),
+  ]);
+  const ids = s.activeDecisions().map((d) => d.id);
+  assert.ok(!ids.includes(301), 'a past expiresAt is not active even while the server still says expired:false');
+  assert.ok(ids.includes(302), 'a future expiresAt is active');
+  assert.ok(!ids.includes(303), 'a server-expired decision is not active');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('TopCountries_ExcludesEffectivelyExpiredBans', () => {
+  const dir = tempDir();
+  const s = EventStore.open(dir);
+  const past = new Date(Date.now() - 3600_000).toISOString();
+  s.upsertEvents([{ ...ban(310, '8.8.8.8', past, { country: 'NL', expired: false }), expiresAt: past }]);
+  const nl = s.topCountries(10).find((c) => c.name === 'NL');
+  assert.ok(nl, 'the country is present');
+  assert.equal(nl.bans, 0, 'its only ban has expired, so it no longer counts as currently banned');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 const SCORING = { recidivistBanThreshold: 3, aggressiveEventThreshold: 1000, aggressiveScenarioThreshold: 2,
   eventWeight: 1, scenarioWeight: 100, banWeight: 500 };
 
