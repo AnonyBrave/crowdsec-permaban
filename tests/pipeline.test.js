@@ -632,3 +632,83 @@ test('RunCycle_FullPullAfterResync_AdvancesWatermarkToNewMaxId', async () => {
   assert.equal(store.since.decisions, 200, 'the full pull adopts the new max decision id');
   fs.rmSync(dir, { recursive: true, force: true });
 });
+// Task 5 — external-ban notifications: on incremental (non-full, non-firstRun) cycles each fetched ban decision whose
+// scenario is not the app's own gets one Discord line (🟠 short / 🔴 permanent via banEmoji), grouped into a single
+// alert past a flood threshold, and a failing webhook is logged but never stops the cycle.
+const extBan = (id, ip, scenario, duration, country = '') =>
+  ({ source: 'crowdsec', kind: 'decision', id, ip, ts: '2026-12-19T09:00:00.000Z',
+     decisionType: 'ban', decisionAction: 'ban', scenario, duration, country });
+
+// A pipeline mid-incremental-sync: watermark held + a fresh full-sync stamp, so `full` is false and the liveness sweep
+// is skipped. `notifier` captures every Discord send as {title, body}; `logs` the activity lines.
+function incrementalPipeline(items, watermarks, over = {}) {
+  const dir = tempDir();
+  const store = EventStore.open(dir);
+  const s = settings({ initialized: true, autoBanEnabled: false, ...over });
+  store.since.decisions = 100;
+  const source = incrementalSource(watermarks, items);
+  const logs = [], notices = [];
+  const p = new Pipeline({ getSettings: () => s, store, source, log: (l) => logs.push(l), blockFetcher: async () => '' });
+  store.setDecisionSync(new Date().toISOString());
+  p.notifier = (title, body) => notices.push({ title, body });
+  return { dir, store, settings: s, pipeline: p, source, logs, notices };
+}
+
+test('ExternalBans_IncrementalCycle_OneNotifyPerBan_OwnScenarioExcluded', async () => {
+  const h = incrementalPipeline([
+    extBan(201, '9.9.9.1', 'crowdsecurity/ssh-bf', '4h', 'FR'),
+    extBan(202, '9.9.9.2', 'Permaban/recidivist', '876000h', 'US'),
+    extBan(203, '9.9.9.3', 'manual/web-ui', '2160h', 'US'),
+    extBan(204, '9.9.9.4', '', '48h', ''),
+  ], { alerts: null, decisions: 999 },
+  { banScenario: 'Permaban/recidivist', blocklists: [{ url: 'http://x/l.txt', enabled: false, banScenario: 'Permaban/blocklist30d' }] });
+
+  await h.pipeline.runCycle();
+
+  const bans = h.notices.filter((n) => n.title === 'PermaBan — CrowdSec ban');
+  assert.equal(bans.length, 3, 'A, C and D are announced; B is the app\'s own scenario');
+  assert.equal(bans[0].body, '🟠 9.9.9.1 — crowdsecurity/ssh-bf — 4h — FR');
+  assert.equal(bans[1].body, '🔴 9.9.9.3 — manual/web-ui — 2160h — US');
+  assert.equal(bans[2].body, '🟠 9.9.9.4 — (no scenario) — 48h', 'empty country is omitted, empty scenario is labelled');
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('ExternalBans_Flood_GroupedIntoOneChunkedAlert', async () => {
+  const rows = Array.from({ length: 25 }, (_, i) => extBan(300 + i, `9.9.8.${i}`, 'crowdsecurity/ssh-bf', '4h', 'FR'));
+  const h = incrementalPipeline(rows, { alerts: null, decisions: 999 });
+
+  await h.pipeline.runCycle();
+
+  const bans = h.notices.filter((n) => n.title === 'PermaBan — CrowdSec ban');
+  assert.equal(bans.length, 1, '>20 external bans go out as one grouped alert, not 25 messages');
+  assert.ok(bans[0].body.startsWith('25 new bans:'), 'the grouped body carries the count header');
+  assert.ok(bans[0].body.includes('9.9.8.24'), 'every ban is listed in the group');
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('ExternalBans_WebhookFailure_LogsAndKeepsCycle_WatermarkAdvances', async () => {
+  const h = incrementalPipeline([extBan(401, '9.9.7.1', 'crowdsecurity/ssh-bf', '4h', 'FR')], { alerts: null, decisions: 777 });
+  h.pipeline.notifier = () => { throw new Error('webhook down'); };
+
+  await h.pipeline.runCycle();
+
+  assert.ok(h.logs.some((l) => l.includes('NOTIFY FAILED PermaBan — CrowdSec ban')), 'the failing webhook is logged');
+  assert.equal(h.store.since.decisions, 777, 'the watermark still advances despite the failed notification');
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('ExternalBans_FullCycle_SkipsNotifications', async () => {
+  // No watermark held → a full pull: the listing is re-read whole, so announcing every stored ban would flood the channel.
+  const dir = tempDir();
+  const store = EventStore.open(dir);
+  const s = settings({ initialized: true, autoBanEnabled: false });
+  const source = incrementalSource({ alerts: null, decisions: 555 }, [extBan(501, '9.9.6.1', 'crowdsecurity/ssh-bf', '4h', 'FR')]);
+  const p = new Pipeline({ getSettings: () => s, store, source, log: () => {}, blockFetcher: async () => '' });
+  const notices = [];
+  p.notifier = (title, body) => notices.push({ title, body });
+
+  await p.runCycle();
+
+  assert.equal(notices.filter((n) => n.title === 'PermaBan — CrowdSec ban').length, 0, 'a full pull announces no external bans');
+  fs.rmSync(dir, { recursive: true, force: true });
+});

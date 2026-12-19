@@ -16,6 +16,10 @@ const SNAPSHOT_BANNED_ROWS = 2000;
 
 const FULL_SYNC_HOURS = 24;
 
+/// More external bans than this in a single incremental cycle go out as one grouped chunked alert instead of one
+/// message per ban, so a bulk CrowdSec decision (or a misconfigured scenario) never floods the channel.
+const EXTERNAL_BAN_GROUP_THRESHOLD = 20;
+
 /// The incremental decision pull is cheap, but the Web UI's expiry/unban bookkeeping can drift between full reads, so
 /// the whole listing is re-paged on a cadence: `resyncDue` is true when there is no stamp yet (first run, or a store
 /// that predates this schedule) or the last full sync is at least `intervalMs` old. Pure and exported so the cadence
@@ -386,6 +390,26 @@ export class Pipeline {
             (suggestionsOnly.length > 3 ? ` (+${suggestionsOnly.length - 3} more)` : '') +
             ' — open PermaBan to review';
         await this.notify('PermaBan — new candidate(s)', text);
+      }
+
+      // External bans: decisions the CrowdSec Web UI (or a human) created that PermaBan did not issue — the app's own
+      // scenarios are excluded. Announced on incremental cycles only: a full pull re-reads the whole listing, and
+      // announcing every stored ban would bury the channel. One message per ban, or a single grouped alert past
+      // EXTERNAL_BAN_GROUP_THRESHOLD. The notify seam already logs a failing webhook, so a dead notifier never stalls a cycle.
+      if (!full) {
+        const own = new Set([s.banScenario, ...(s.blocklists ?? []).map((b) => b?.banScenario)].filter(Boolean));
+        const external = events.filter((e) => e.kind === 'decision' && e.decisionType === 'ban'
+          && (e.decisionAction ?? '') !== 'unban' && !own.has(e.scenario ?? ''));
+        if (external.length > 0) {
+          const lines = external.map((d) => `${banEmoji(d.duration)} ${d.ip} — ${d.scenario || '(no scenario)'} — ${d.duration || '?'}${d.country ? ` — ${d.country}` : ''}`);
+          for (const d of external) this.log(`EXTERNAL BAN ${d.ip} — ${d.scenario || '(no scenario)'} (${d.duration || '?'})`);
+          const title = 'PermaBan — CrowdSec ban';
+          if (lines.length === 1) await this.notify(title, lines[0]);
+          else if (lines.length <= EXTERNAL_BAN_GROUP_THRESHOLD)
+            for (const l of lines) await this.notify(title, l);
+          else
+            await this.notifyChunked(title, [`${lines.length} new bans:`, ...lines]);
+        }
       }
     }
 
