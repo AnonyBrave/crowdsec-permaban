@@ -301,7 +301,7 @@ export class Pipeline {
     }
 
     // 1.6) Imported blocklist — after the liveness sync so `activeDecisions()` is current for unban-by-id lookups,
-    // before scoring so list-banned IPs leave the candidate pool with `currentlyBanned`.
+    // before scoring so list-banned IPs leave the candidate pool as PermaBan's own (`permaBanOwns` below).
     const bl = await this.syncBlocklist(s, result);
 
     // List bans are deliberately **not** part of the webhook alert: an imported list re-bans up to `capPerCycle` IPs
@@ -310,14 +310,18 @@ export class Pipeline {
     const autoBannedNow = new Set();
     for (const ip of bl.added) autoBannedNow.add(ip);   // protect from reconcile in the same cycle, like rule bans
 
-    // 2) Score. IPs already banned are not candidates: they belong in the Banned view and re-enter this list
-    // when their ban expires.
+    // 2) Score. A ban PermaBan issued itself — a recidivist ban or an imported-list ban — keeps the IP out of the
+    // candidate pool while it is live: PermaBan already owns it, and a second POST would only duplicate the
+    // decision. An EXTERNAL ban (CrowdSec itself, cscli, a third-party list) no longer does: the rules ban the IP
+    // on top and the two decisions coexist (product decision, 2026-12-21).
     const profiles = scoreProfiles(this.store.aggregates(), s.scoring);
     const byIp = new Map(profiles.map((p) => [p.ip, p]));
     const autoBannedByStore = this.store.autoBannedIps();
+    const permaBanOwns = new Set(autoBannedByStore);
+    for (const b of this.store.blockTracked()) permaBanOwns.add(b.ip);
 
     const candidates = profiles
-      .filter((p) => p.isCandidate && !p.currentlyBanned)
+      .filter((p) => p.isCandidate && !(permaBanOwns.has(p.ip) && p.currentlyBanned))
       .sort((a, b) => b.score - a.score
         || (String(b.lastSeen ?? b.firstSeen ?? '')).localeCompare(String(a.lastSeen ?? a.firstSeen ?? '')));
 
@@ -327,22 +331,29 @@ export class Pipeline {
     const failureMessages = [];
     const autoBanMessages = [];   // rule auto-bans only — imported-list bans never join the webhook alert
 
+    // Scenarios this app issues bans under — its own recidivist scenario plus every configured list's. The pre-POST
+    // check tells "the server already holds OUR ban" (adopt) from "someone else's ban" (post on top, coexist).
+    const ownScenarios = new Set([s.banScenario, ...(s.blocklists ?? []).map((b) => b?.banScenario)].filter(Boolean));
+
     // 3) Apply rules.
     for (const c of candidates) {
       const decision = evaluate(c, s);
 
-      if (decision.action === Action.AutoBan && !autoBannedByStore.has(c.ip) && !c.currentlyBanned) {
-        // The store’s decision view is incomplete (the listing is capped) and the server silently dedups a repeat
-        // POST — so ask the server before posting. An IP it already holds an active ban for is adopted, not
-        // re-banned: no pointless POST and, above all, no "auto-ban issued" alert for a ban this app did not
-        // create. A source without the check (test fixtures, older builds) answers "unknown" and keeps the old flow.
-        const alreadyBanned = typeof this.source.findActiveBan === 'function'
-          ? await this.source.findActiveBan(c.ip)
-          : false;
-        if (alreadyBanned === true) {
+      if (decision.action === Action.AutoBan && !autoBannedByStore.has(c.ip)) {
+        // The store's decision view is incomplete (the listing is capped), so ask the server before posting — but
+        // only its OWN scenarios adopt: a repeat of this app's ban is deduped server-side, and re-announcing it
+        // would flood the channel. A ban someone ELSE created (CrowdSec, cscli, a third-party list) is not
+        // PermaBan's to honour: the app posts its own decision on top and the two coexist. A source without the
+        // check (test fixtures, older builds) answers "unknown" (null) and keeps the old flow.
+        const serverRows = typeof this.source.findActiveBans === 'function'
+          ? await this.source.findActiveBans(c.ip)
+          : null;
+        const holdsOwnBan = Array.isArray(serverRows)
+          && serverRows.some((d) => ownScenarios.has(String(d?.scenario ?? '').trim()));
+        if (holdsOwnBan) {
           this.store.recordAutoBan(c.ip, null, c.country, c.score, decision.reason);
           autoBannedNow.add(c.ip);
-          this.log(`AUTO-BAN ADOPTED ${c.ip} — the server already holds an active decision (${decision.reason}); no POST issued, no alert sent.`);
+          this.log(`AUTO-BAN ADOPTED ${c.ip} — the server already holds this app's active decision (${decision.reason}); no POST issued, no alert sent.`);
         } else {
           const reason = `${s.banReasonPrefix}: ${decision.reason}`;
           progress(`Auto-banning candidate ${c.ip} — ${decision.reason}`);
@@ -397,9 +408,8 @@ export class Pipeline {
       // announcing every stored ban would bury the channel. One message per ban, or a single grouped alert past
       // EXTERNAL_BAN_GROUP_THRESHOLD. The notify seam already logs a failing webhook, so a dead notifier never stalls a cycle.
       if (!full) {
-        const own = new Set([s.banScenario, ...(s.blocklists ?? []).map((b) => b?.banScenario)].filter(Boolean));
         const external = events.filter((e) => e.kind === 'decision' && e.decisionType === 'ban'
-          && (e.decisionAction ?? '') !== 'unban' && !own.has(e.scenario ?? ''));
+          && (e.decisionAction ?? '') !== 'unban' && !ownScenarios.has(e.scenario ?? ''));
         if (external.length > 0) {
           const lines = external.map((d) => `${banEmoji(d.duration)} ${d.ip} — ${d.scenario || '(no scenario)'} — ${d.duration || '?'}${d.country ? ` — ${d.country}` : ''}`);
           for (const d of external) this.log(`EXTERNAL BAN ${d.ip} — ${d.scenario || '(no scenario)'} (${d.duration || '?'})`);

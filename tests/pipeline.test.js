@@ -25,10 +25,11 @@ const alert = (id, ip, eventsCount, scenario, ts, country) =>
 const banDecision = (id, ip, ts, { expired = false, country = '' } = {}) =>
   ({ source: 'crowdsec', kind: 'decision', id, ip, ts, decisionType: 'ban', decisionAction: 'ban', expired, country });
 
-// `serverBans` is the server-side ground truth for the pre-POST adoption check (`findActiveBan` in core/source.js):
-// the IPs the Web UI currently holds an active ban for. Tests seed it to reproduce a deployment where the polled
-// decision listing never shows a decision the server actually has (capped listing + silent dedup of a repeat POST).
-function mockSource(events, serverBans = new Set()) {
+// `serverBans` is the server-side ground truth for the pre-POST check (`findActiveBans` in core/source.js): a map
+// ip → scenarios of the active bans the Web UI currently holds for that IP. The pipeline adopts only when one of
+// those scenarios is its own; a foreign ban no longer holds the rule ban back. Tests seed it to reproduce a
+// deployment where the polled listing never shows a decision the server actually has (capped listing).
+function mockSource(events, serverBans = new Map()) {
   const calls = [];
   return {
     calls,
@@ -36,14 +37,14 @@ function mockSource(events, serverBans = new Set()) {
     async fetchEvents() { return events.map((e) => ({ ...e })); },
     async ban(ip, duration, reason, scenario) { calls.push({ ip, duration, reason, scenario }); return { success: true, message: 'Decision added', ids: '1' }; },
     async unban(id) { calls.push({ unban: id }); return { success: true, message: 'Decision removed', deleted: 1 }; },
-    async findActiveBan(ip) { return serverBans.has(ip); },
+    async findActiveBans(ip) { return (serverBans.get(ip) ?? []).map((scenario) => ({ scenario })); },
   };
 }
 
 // `fetcher` is the imported-list seam (async url → list text); when it throws, the pipeline logs and keeps its state.
 // `progress` collects the pipeline's mid-cycle progress lines (the SSE `progress` frames in production) so a test can
 // watch a long cycle's phases instead of only its end result.
-function harness(initialEvents, over = {}, fetcher = async () => '', serverBans = new Set()) {
+function harness(initialEvents, over = {}, fetcher = async () => '', serverBans = new Map()) {
   const dir = tempDir();
   const store = EventStore.open(dir);
   const s = settings(over);
@@ -459,9 +460,10 @@ test('ProgressLines_ReportEachFetchedPage_AndTheCycleDuration', async () => {
 // ── server-side ground truth for auto-bans (the live Discord flood): the deployment's decision listing is capped, so
 // an old active decision lives on the server forever without entering the store, and the Web UI silently dedups a
 // repeat POST — the store says "not banned" cycle after cycle while the server holds the ban. The old code re-POSTed
-// and re-announced "auto-ban issued" on alternate cycles, forever; the fix asks the server before posting and adopts.
+// and re-announced "auto-ban issued" on alternate cycles, forever; the fix asks the server before posting and adopts
+// — but only when the decision carries one of the app's own scenarios (the coexistence tests below).
 test('ServerAlreadyHoldsTheBan_AdoptsIt_WithoutRePostingOrAlerting', async () => {
-  const serverBans = new Set(['45.148.10.80']);
+  const serverBans = new Map([['45.148.10.80', ['manual/web-ui']]]);   // the app's own scenario
   const h = harness(seeds('45.148.10.80'), {}, async () => '', serverBans);
 
   const r1 = await h.pipeline.runCycle();                 // baseline cycle: the server already holds the ban
@@ -491,7 +493,7 @@ test('ServerAlreadyHoldsTheBan_AdoptsIt_WithoutRePostingOrAlerting', async () =>
 test('GenuineNewBan_StillPostsAndAlerts_WhenServerHasNoActiveDecision', async () => {
   // The adoption check only silences bans the server already holds: with nothing live on the server, a new ban
   // episode (flag cleared, no active decision anywhere) must still be posted and announced.
-  const h = harness(seeds(), {}, async () => '', new Set());
+  const h = harness(seeds(), {}, async () => '', new Map());
 
   await h.pipeline.runCycle();                            // baseline: posted, silent
   assert.equal(h.source.calls.length, 1);
@@ -505,11 +507,56 @@ test('GenuineNewBan_StillPostsAndAlerts_WhenServerHasNoActiveDecision', async ()
   fs.rmSync(h.dir, { recursive: true, force: true });
 });
 
+// ── coexistence (product decision, 2026-12-21): an EXTERNAL ban — CrowdSec's own scenario, cscli, a third-party
+// list — no longer holds a candidate back. PermaBan posts its own ban on top and the foreign decision stays
+// listed. Only a ban PermaBan issued itself (recidivist or imported list) keeps an IP out of the candidate pool.
+test('ExternalBan_ActiveInStore_StillCandidates_AndGetsItsOwnBan', async () => {
+  const h = harness([
+    ...seeds('9.9.9.9'),
+    banDecision(200, '9.9.9.9', new Date().toISOString(), { country: 'US' }),   // foreign, active
+  ]);
+
+  const r = await h.pipeline.runCycle();
+
+  assert.equal(r.autoBansIssued, 1);                       // the foreign ban no longer blocks the rule ban
+  assert.deepEqual(h.source.calls[0], { ip: '9.9.9.9', duration: '876000h',
+    reason: 'permaban: recidivist (4 bans)', scenario: 'manual/web-ui' });   // the active foreign ban counts as a 4th ban
+  // Coexistence is visible both ways: the IP is a candidate, and its foreign decision sits in the Banned view.
+  assert.ok(r.candidates.some((c) => c.ip === '9.9.9.9'));
+  assert.ok(r.banned.some((b) => b.ip === '9.9.9.9' && b.id === 200));
+
+  // Cycle 2: the app's own decision is listed → PermaBan owns the IP → out of the candidate pool, no second POST.
+  h.source.setEvents([
+    ...seeds('9.9.9.9'),
+    banDecision(200, '9.9.9.9', new Date().toISOString(), { country: 'US' }),
+    banDecision(201, '9.9.9.9', new Date().toISOString(), { country: 'US' }),
+  ]);
+  const r2 = await h.pipeline.runCycle();
+  assert.equal(h.source.calls.length, 1);
+  assert.ok(!r2.candidates.some((c) => c.ip === '9.9.9.9'));
+
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('ServerHoldsAForeignBan_PostsTheAppBan_InsteadOfAdopting', async () => {
+  // The server-side check distinguishes scenarios: only the app's own scenarios adopt (the capped-listing safety
+  // net). A ban someone else created is not PermaBan's to honour — it posts its own on top.
+  const h = harness(seeds(), {}, async () => '', new Map([['1.2.3.4', ['crowdsecurity/http-cve-probing']]]));
+
+  const r = await h.pipeline.runCycle();
+  assert.equal(h.source.calls.length, 1);                  // posted — not adopted
+  assert.equal(r.autoBansIssued, 1);
+  assert.ok(h.logs.some((l) => l.includes('AUTO-BANNED 1.2.3.4')));
+  assert.ok(!h.logs.some((l) => l.includes('AUTO-BAN ADOPTED')));
+
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
 // Discord emoji rule: a ban of 90 days or more is a permaban and carries 🔴; a shorter one — the few-hours/days
 // bans that come directly from CrowdSec — carries 🟠. The marker travels with the line, and blocklist bans stay
 // out of the webhook entirely (their own rule).
 test('BanAlertLines_CarryEmoji_FromTheBanDuration_Red90DaysPlus_OrangeShorter', async () => {
-  const short = harness(seeds(), { permanentDuration: '48h' }, async () => '', new Set());
+  const short = harness(seeds(), { permanentDuration: '48h' }, async () => '', new Map());
   await short.pipeline.runCycle();                        // baseline: posted, silent
   short.store.removeAutoBan('1.2.3.4');
   await short.pipeline.runCycle();
@@ -518,7 +565,7 @@ test('BanAlertLines_CarryEmoji_FromTheBanDuration_Red90DaysPlus_OrangeShorter', 
   assert.ok(shortIssued[0].includes('🟠 1.2.3.4'), `a 48h ban must carry 🟠: ${shortIssued[0]}`);
   fs.rmSync(short.dir, { recursive: true, force: true });
 
-  const permanent = harness(seeds(), { permanentDuration: '2160h' }, async () => '', new Set());   // exactly 90 days
+  const permanent = harness(seeds(), { permanentDuration: '2160h' }, async () => '', new Map());   // exactly 90 days
   await permanent.pipeline.runCycle();
   permanent.store.removeAutoBan('1.2.3.4');
   await permanent.pipeline.runCycle();
@@ -569,7 +616,7 @@ function incrementalSource(watermarks, items = []) {
     async fetchEvents(since) { sinceReceived.push(since ? { ...since } : null); return { items: items.map((e) => ({ ...e })), watermarks }; },
     async ban() { return { success: true, message: 'Decision added', ids: '1' }; },
     async unban() { return { success: true, message: 'Decision removed', deleted: 1 }; },
-    async findActiveBan() { return false; },
+    async findActiveBans() { return []; },
   };
 }
 
