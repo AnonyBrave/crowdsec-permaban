@@ -19,7 +19,11 @@ import { parseDurationHours, goDurationFromMs } from './format.js';
 export class SourceAuthException extends Error {}
 export class SourceException extends Error {}
 
-const TIMEOUT_MS = 60_000;
+// 3 minutes, measured live: the first-run 7-day alerts backfill (limit=0 over 168 h) took 86.5 s on a busy
+// instance — 10 MB of alerts — and every cycle aborted at the old 60 s, so the watermark never advanced and the
+// same backfill re-queried forever ("The operation was aborted due to timeout", every cycle). Deltas are ~1.5 MB;
+// only the one-time backfill is heavy, and it must be allowed to finish.
+const TIMEOUT_MS = 180_000;
 const OVERLAP_MS = 24 * 3600 * 1000;   // the alerts watermark is pushed back one day: duplicate rows dedup, gaps never open
 const FIRST_RUN_SINCE = '168h';        // parity with the Web UI era's 7-day cache
 const MAX_BAN_ROWS = 5000;             // findActiveBans sanity cap: above it the answer is "unknown", never a wrong "no"
