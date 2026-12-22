@@ -72,6 +72,7 @@ export class EventStore {
     this.events = new Map();            // source:kind:id -> event
     this.autoBans = new Map();          // ip -> {ip, decisionId, country, score, reason, bannedAt}
     this.notified = new Set();          // ips already notified (notification dedup)
+    this.notifyMemo = new Map();        // `${kind}|${ip}` → {at, suppressed}: webhook alert dedup memo (the pipeline's notifyGate)
     this.expiredOverrides = new Set();  // decision ids this app marked expired locally
     this.deletedKeys = new Set();       // rows retention removed locally
     this.bansIssuedTotal = 0;           // lifetime count of permanent bans issued by this app, persisted as `autoBansTotal`
@@ -112,6 +113,14 @@ export class EventStore {
       const st = JSON.parse(fs.readFileSync(this.statePath, 'utf8'));
       for (const b of st.autoBans ?? []) this.autoBans.set(b.ip, b);
       for (const ip of st.notified ?? []) this.notified.add(ip);
+      // Webhook dedup memo: entries written by earlier launches. Garbage never throws: an unparsable stamp drops
+      // the entry, a negative counter blanks to zero.
+      const memo = st.notifyMemo && typeof st.notifyMemo === 'object' ? st.notifyMemo : {};
+      for (const [k, v] of Object.entries(memo)) {
+        if (!v || typeof v.at !== 'string' || !Number.isFinite(Date.parse(v.at))) continue;
+        const sup = Math.floor(Number(v.suppressed));
+        this.notifyMemo.set(k, { at: v.at, suppressed: Number.isFinite(sup) && sup > 0 ? sup : 0 });
+      }
       for (const k of st.deletedKeys ?? []) { this.deletedKeys.add(k); this.events.delete(k); }
       for (const id of st.expiredOverrides ?? []) this.expiredOverrides.add(Number(id));
       // A counter written by an earlier version, a bad value, or none at all → start from zero; never throw on load.
@@ -244,6 +253,12 @@ export class EventStore {
 
   markNotified(ips) { for (const ip of ips) this.notified.add(ip); }
 
+  /// Webhook dedup memo: one entry per (kind, ip) — when the last alert for that pair went out and how many repeats
+  /// were swallowed since. The pipeline reads it through its notify gate; a read-only launch keeps reading the loaded
+  /// memo but records nothing, like every other write here.
+  notifyMemoGet(kind, ip) { return this.notifyMemo.get(`${kind}|${ip}`) ?? null; }
+  notifyMemoSet(kind, ip, entry) { if (this.readOnly) return; this.notifyMemo.set(`${kind}|${ip}`, entry); }
+
   // ── imported lists (multiple URLs) ───────────────────────────────────────
   /// An IP owned by one of the imported lists. The permanent ban itself goes through `recordAutoBan` (same lifetime counter,
   /// same "by app" flag in the Banned view); here we only track what each URL owns: which list added the IP and — once it is
@@ -304,6 +319,7 @@ export class EventStore {
       fs.writeFileSync(this.statePath, JSON.stringify({
         autoBans: [...this.autoBans.values()],
         notified: [...this.notified],
+        notifyMemo: Object.fromEntries(this.notifyMemo),
         expiredOverrides: [...this.expiredOverrides],
         deletedKeys: [...this.deletedKeys],
         autoBansTotal: this.bansIssuedTotal,

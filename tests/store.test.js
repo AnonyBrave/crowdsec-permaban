@@ -32,6 +32,26 @@ test('UpsertDedupesByIdAndRefreshesFields', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('NotifyMemo_RoundTripsThroughStateJson_AndIgnoresGarbage', () => {
+  const dir = tempDir();
+  const s = new EventStore(dir);
+  s.notifyMemoSet('issued', '1.1.1.1', { at: '2026-11-05T12:00:00.000Z', suppressed: 3 });
+  s.persist();
+
+  const reopened = EventStore.open(dir);
+  assert.deepEqual(reopened.notifyMemoGet('issued', '1.1.1.1'), { at: '2026-11-05T12:00:00.000Z', suppressed: 3 });
+  assert.equal(reopened.notifyMemoGet('failed', '1.1.1.1'), null);
+
+  // Garbage in state.json never throws: an unparsable stamp drops the entry, a negative counter blanks to zero.
+  fs.writeFileSync(reopened.statePath, JSON.stringify({
+    notifyMemo: { 'issued|2.2.2.2': { at: 'junk', suppressed: 3 }, 'issued|3.3.3.3': { at: '2026-11-05T12:00:00.000Z', suppressed: -2 } },
+  }));
+  const third = EventStore.open(dir);
+  assert.equal(third.notifyMemoGet('issued', '2.2.2.2'), null);
+  assert.deepEqual(third.notifyMemoGet('issued', '3.3.3.3'), { at: '2026-11-05T12:00:00.000Z', suppressed: 0 });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('Aggregates_ComputePerIpTotals', () => {
   const dir = tempDir();
   const s = new EventStore(dir);

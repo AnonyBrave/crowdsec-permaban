@@ -243,6 +243,20 @@ export class Pipeline {
     }
   }
 
+  /// Webhook dedup gate: one alert per (kind, ip) per cooldown window (`notifyDedupHours`, default 6, 0 = off).
+  /// The memo lives in the store, so a restart resumes it. `send` says whether the line may go out now;
+  /// `suppressed` counts the repeats the memo swallowed since the last alert that went out (summarized on this
+  /// one); `at` is the memo's stamp, kept when a repeat is counted. An off window (0) never reads nor stamps.
+  notifyGate(kind, ip) {
+    const raw = Number(this.getSettings().notifyDedupHours);
+    const hours = Number.isFinite(raw) ? Math.max(0, raw) : 6;
+    if (hours <= 0) return { send: true, suppressed: 0, hours: 0, at: null };
+    const entry = this.store.notifyMemoGet(kind, ip);
+    const suppressed = entry?.suppressed ?? 0;
+    const fresh = entry != null && Date.now() - Date.parse(entry.at) < hours * 3600000;
+    return { send: !fresh, suppressed, hours, at: entry?.at ?? null };
+  }
+
   async pollOnce() {
     if (this.busy) return this.busy;         // manual refresh while a cycle runs → join it, never two at once
     this.busy = this.runCycle();
@@ -332,6 +346,7 @@ export class Pipeline {
     const newlyNotified = [];
     const failureMessages = [];
     const autoBanMessages = [];   // rule auto-bans only — imported-list bans never join the webhook alert
+    let issuedCount = 0;          // rule bans issued this cycle, webhook suppression or not
 
     // Scenarios this app issues bans under — its own recidivist scenario plus every configured list's. The pre-POST
     // check tells "the server already holds OUR ban" (adopt) from "someone else's ban" (post on top, coexist).
@@ -364,11 +379,32 @@ export class Pipeline {
           if (ban.success) {
             this.store.recordAutoBan(c.ip, null, c.country, c.score, decision.reason);
             autoBannedNow.add(c.ip);
-            // The Discord marker: 🔴 permanent ban (90 days+), 🟠 shorter CrowdSec ban.
-            autoBanMessages.push(`${banEmoji(s.permanentDuration)} ${c.ip} — ${decision.reason} (${s.permanentDuration})`);
+            issuedCount++;
+            // The webhook memo is the second net against the live flood: the adoption check above silences repeats
+            // the server still holds, but a degraded LAPI can answer it with nothing and let the same IP
+            // re-announce every cycle. Inside the cooldown window the issuance counts, the alert waits.
+            // The baseline cycle never consults nor stamps the memo: its notifications are suppressed wholesale,
+            // so stamping there would swallow the FIRST real alert of the next episode.
+            const gate = firstRun ? { send: true, suppressed: 0, hours: 0, at: null } : this.notifyGate('issued', c.ip);
+            if (gate.send) {
+              // The Discord marker: 🔴 permanent ban (90 days+), 🟠 shorter CrowdSec ban.
+              const note = gate.suppressed > 0 ? ` — ${gate.suppressed} repeats deduped in the last ${gate.hours}h` : '';
+              autoBanMessages.push(`${banEmoji(s.permanentDuration)} ${c.ip} — ${decision.reason} (${s.permanentDuration})${note}`);
+              if (gate.hours > 0) this.store.notifyMemoSet('issued', c.ip, { at: new Date().toISOString(), suppressed: 0 });
+            } else {
+              this.store.notifyMemoSet('issued', c.ip, { at: gate.at, suppressed: gate.suppressed + 1 });
+              this.log(`AUTO-BAN ALERT DEDUPED ${c.ip} — last alert less than ${gate.hours}h ago (${gate.suppressed + 1} repeat(s) swallowed).`);
+            }
             this.log(`AUTO-BANNED ${c.ip} — ${decision.reason}`);
           } else {
-            failureMessages.push(`${c.ip}: ${ban.message}`);
+            const gate = firstRun ? { send: true, suppressed: 0, hours: 0, at: null } : this.notifyGate('failed', c.ip);
+            if (gate.send) {
+              failureMessages.push(`${c.ip}: ${ban.message}`);
+              if (gate.hours > 0) this.store.notifyMemoSet('failed', c.ip, { at: new Date().toISOString(), suppressed: 0 });
+            } else {
+              this.store.notifyMemoSet('failed', c.ip, { at: gate.at, suppressed: gate.suppressed + 1 });
+              this.log(`AUTO-BAN ALERT DEDUPED ${c.ip} (failed) — last alert less than ${gate.hours}h ago (${gate.suppressed + 1} repeat(s) swallowed).`);
+            }
             this.log(`AUTO-BAN FAILED ${c.ip}: ${ban.message}`);
           }
         }
@@ -484,7 +520,7 @@ export class Pipeline {
     };
 
     // Rule auto-bans only: the list bans this cycle issued are counted separately and stay out of the webhook alert.
-    result.autoBansIssued = autoBanMessages.length;
+    result.autoBansIssued = issuedCount;   // the dedup memo never hides an issuance: the counter counts bans, not webhook lines
     // The dashboard card needs both: what this cycle issued, and the lifetime count persisted in `state.json` — a page
     // opened after an idle stretch must show the bans it has been issuing for weeks, not 0.
     result.autoBansTotal = this.store.autoBansTotal();

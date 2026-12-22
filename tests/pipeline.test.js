@@ -775,3 +775,86 @@ test('ExternalBans_FullCycle_SkipsNotifications', async () => {
   assert.equal(store.since.decisions, 200, 'the new max id is still adopted');
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+// ── webhook dedup (the live Discord flood, second net): the server-side adoption check above silences repeats the
+// server still holds, but a degraded LAPI (saturated by another consumer, a capped listing) can answer the per-IP
+// check with nothing and let the same IP re-announce every cycle anyway. The notify memo is the second net: one
+// webhook alert per (kind, ip) per cooldown window (`notifyDedupHours`, default 6, 0 = off), repeats counted and
+// summarized on the next alert that goes out. The memo lives in `state.json`, so a restart resumes it.
+const dedupHarness = (over = {}) => harness(seeds(), over, async () => '', new Map());
+const issuedNotices = (h) => h.notices.filter((n) => n.startsWith('PermaBan — auto-ban issued'));
+const failedNotices = (h) => h.notices.filter((n) => n.startsWith('PermaBan — auto-ban failed'));
+
+test('WebhookDedup_SameIpWithinCooldown_SendsOnce_ThenSummarizesTheRepeats', async () => {
+  const h = dedupHarness();
+  await h.pipeline.runCycle();                       // baseline: silent
+  h.store.removeAutoBan('1.2.3.4');
+  await h.pipeline.runCycle();                       // episode 1: the alert goes out, the memo is stamped
+  assert.equal(issuedNotices(h).length, 1);
+
+  h.store.removeAutoBan('1.2.3.4');
+  const r3 = await h.pipeline.runCycle();            // episode 2 inside the window: ban issued, alert swallowed
+  assert.equal(r3.autoBansIssued, 1);                // the issuance still counts…
+  assert.equal(issuedNotices(h).length, 1, '…but the webhook stays quiet');
+  assert.ok(h.logs.some((l) => l.includes('AUTO-BAN ALERT DEDUPED 1.2.3.4')));
+
+  h.store.removeAutoBan('1.2.3.4');
+  await h.pipeline.runCycle();                       // episode 3: still inside the window
+  assert.equal(issuedNotices(h).length, 1);
+  assert.equal(h.store.notifyMemoGet('issued', '1.2.3.4').suppressed, 2);
+
+  // The window expires: the next alert goes out again and summarizes what was swallowed in the meantime.
+  h.store.notifyMemoSet('issued', '1.2.3.4', { at: new Date(Date.now() - 7 * 3600000).toISOString(), suppressed: 2 });
+  h.store.removeAutoBan('1.2.3.4');
+  await h.pipeline.runCycle();
+  const sent = issuedNotices(h);
+  assert.equal(sent.length, 2);
+  assert.ok(sent[1].includes('1.2.3.4'), 'the re-alert names the IP');
+  assert.ok(sent[1].includes('2 repeats deduped in the last 6h'), `the re-alert summarizes the swallowed repeats: ${sent[1]}`);
+  assert.equal(h.store.notifyMemoGet('issued', '1.2.3.4').suppressed, 0, 'the counter resets after the summary');
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('WebhookDedup_HoursZero_DisablesTheMemo', async () => {
+  const h = dedupHarness({ notifyDedupHours: 0 });
+  await h.pipeline.runCycle();
+  h.store.removeAutoBan('1.2.3.4');
+  await h.pipeline.runCycle();
+  h.store.removeAutoBan('1.2.3.4');
+  await h.pipeline.runCycle();
+  assert.equal(issuedNotices(h).length, 2, 'a 0-hour window means every episode announces again');
+  assert.equal(h.store.notifyMemoGet('issued', '1.2.3.4'), null, 'an off window never stamps the memo');
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('WebhookDedup_MemoSurvivesARestart_AndStillSwallowsTheRepeat', async () => {
+  const h = dedupHarness();
+  await h.pipeline.runCycle();                       // baseline
+  h.store.removeAutoBan('1.2.3.4');
+  await h.pipeline.runCycle();                       // alert 1 + memo
+  h.store.removeAutoBan('1.2.3.4');
+  await h.pipeline.runCycle();                       // suppressed by the memo
+  assert.equal(issuedNotices(h).length, 1);
+
+  const reopened = EventStore.open(h.dir);           // next launch: the memo comes back from state.json
+  const notices2 = [];
+  const p2 = new Pipeline({ getSettings: () => h.settings, store: reopened, source: h.source, log: () => {} });
+  p2.notifier = (title, body) => notices2.push(`${title}: ${body}`);
+  reopened.removeAutoBan('1.2.3.4');                // the server-side view no longer holds it (degraded LAPI): the episode re-enters the pool
+  await p2.runCycle();                               // the same episode repeating after the restart
+  assert.equal(notices2.filter((n) => n.startsWith('PermaBan — auto-ban issued')).length, 0, 'the restarted launch keeps the memo');
+  assert.equal(reopened.notifyMemoGet('issued', '1.2.3.4').suppressed, 2);
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('WebhookDedup_FailedBans_AreDedupedPerIpToo', async () => {
+  const h = dedupHarness();
+  h.source.ban = async () => ({ success: false, message: 'LAPI down' });
+  await h.pipeline.runCycle();                       // baseline: silent
+  await h.pipeline.runCycle();                       // episode 1: the failure alert goes out
+  assert.equal(failedNotices(h).length, 1);
+  await h.pipeline.runCycle();                       // episode 2: swallowed
+  assert.equal(failedNotices(h).length, 1);
+  assert.equal(h.store.notifyMemoGet('failed', '1.2.3.4').suppressed, 1);
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
