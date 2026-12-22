@@ -194,6 +194,38 @@ test('Open_ReadsTheRealHistoryReadOnlyWhenTheFolderIsBlocked', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('Load_WarnsWhenTheHistoryFileExistsButCannotBeRead', () => {
+  const dir = tempDir();
+  fs.mkdirSync(path.join(dir, 'events.ndjson'));   // a directory where the log must be → the read fails
+  const s = EventStore.open(dir);                  // writable folder → normal path, load() hits the directory
+  assert.equal(s.totalEvents(), 0);
+  assert.match(s.warning ?? '', /could not be read/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Load_WarnsWhenStateJsonExistsButCannotBeParsed', () => {
+  const dir = tempDir();
+  fs.writeFileSync(path.join(dir, 'state.json'), '{ this is not json');
+  const s = EventStore.open(dir);
+  assert.equal(s.autoBans.size, 0);
+  assert.match(s.warning ?? '', /could not be read/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Load_DecodesMultibyteLinesByteAccurate', () => {
+  const dir = tempDir();
+  const line = (id, payload) => JSON.stringify({ source: 'crowdsec', kind: 'alert', id, ip: `${id}.0.0.1`,
+    ts: '2026-11-05T10:00:00.000Z', country: 'US', scenario: 's/one', eventsCount: 5, raw: payload });
+  fs.writeFileSync(path.join(dir, 'events.ndjson'),
+    [line(1, 'café — naïve'), line(2, '日本語 üñ éè'), line(3, '中文 тест')].join('\n') + '\n', 'utf8');
+  const s = new EventStore(dir); s.load();
+  assert.equal(s.totalEvents(), 3);
+  assert.equal(s.events.get('crowdsec:alert:1').raw, 'café — naïve');
+  assert.equal(s.events.get('crowdsec:alert:2').raw, '日本語 üñ éè');
+  assert.equal(s.events.get('crowdsec:alert:3').raw, '中文 тест');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('StateRoundTrips_AutoBansAndNotifiedIpsSurviveAReload', () => {
   const dir = tempDir();
   const s = EventStore.open(dir);

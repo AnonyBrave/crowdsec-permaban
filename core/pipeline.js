@@ -202,6 +202,9 @@ export class Pipeline {
       } catch (e) {
         connected = false;
         this.emit({ at: new Date().toISOString(), error: e.message });
+        // The SSE frame only reaches browsers open right now; the activity line is what docker logs and the UI
+        // timeline keep, so a cycle that keeps failing is visible instead of silently retrying forever.
+        this.log(`CYCLE FAILED: ${e.message}`);
       }
       if (!this.running) return;
       const s = this.getSettings();

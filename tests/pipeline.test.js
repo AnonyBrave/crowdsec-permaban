@@ -64,6 +64,18 @@ const seeds = (ip = '1.2.3.4', country = 'US') => [
   banDecision(13, ip, '2026-11-01T09:00:00.000Z', { expired: true }),
 ];
 
+// The tick loop's catch is the last resort for anything runCycle rethrows (a fetch timeout, a bug): it must leave a
+// visible activity line, not just an SSE frame a closed browser never sees — a prod incident once ran for hours on
+// silent 3-minute timeouts while healthz still read "ok".
+test('Tick_LogsUnexpectedCycleErrors_InsteadOfFailingSilently', async () => {
+  const h = harness([]);
+  h.source.fetchEvents = async () => { throw new Error('the operation was aborted'); };
+  h.pipeline.start();
+  await new Promise((r) => setTimeout(r, 50));
+  h.pipeline.stop();
+  assert.ok(h.logs.some((l) => /CYCLE FAILED/.test(l)), `expected a CYCLE FAILED activity line, got ${JSON.stringify(h.logs)}`);
+});
+
 test('FirstRun_BaselineNoNotify_AndAutoBansForeignRecidivist', async () => {
   const h = harness(seeds());
 

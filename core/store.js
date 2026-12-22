@@ -35,6 +35,9 @@ const COMPACT_LINES = 20000;
 /// Query-time only — stored rows are never mutated, so a row that later gains a real expiry is re-evaluated fresh.
 const isEffectivelyExpired = (e, now) => e.expired || (e.expiresAt != null && Date.parse(e.expiresAt) <= now);
 
+/// Load warnings stack: history and state fail independently, and the UI shows a single `warning` line.
+const appendWarning = (current, msg) => (current ? `${current} ${msg}` : msg);
+
 export class EventStore {
   /// Opens the store for writing, with the same fallback order as AppOrchestrator.OpenStore:
   /// read-write primary → read-only on the real history (this launch writes nothing) → scratch folder.
@@ -98,16 +101,29 @@ export class EventStore {
   get statePath() { return path.join(this.dir, 'state.json'); }
 
   load() {
+    // The history log can outgrow Node's maximum string length (~512 MB): one readFileSync(..., 'utf8') of such a
+    // file throws ERR_STRING_TOO_LONG. Read it as a Buffer instead (no string limit, lives off-heap) and decode one
+    // line at a time — a UTF-8 sequence never contains a newline byte, so every line slice is valid UTF-8 on its own.
+    // A read failure used to be swallowed as "no history yet", which once left a busy instance running for hours on
+    // an empty store; a file that exists but cannot be read is now a loud warning.
     try {
-      const text = fs.readFileSync(this.logPath, 'utf8');
-      for (const line of text.split('\n')) {
+      const buf = fs.readFileSync(this.logPath);
+      let start = 0;
+      while (start < buf.length) {
+        let nl = buf.indexOf(0x0a, start);
+        if (nl === -1) nl = buf.length;
+        const line = buf.toString('utf8', start, nl);
+        start = nl + 1;
         if (!line.trim()) continue;
         try {
           const e = JSON.parse(line);
           this.events.set(KEY(e), e);   // append-only log: the last write wins
         } catch { /* torn trailing line from a killed process → ignore */ }
       }
-    } catch { /* no history yet */ }
+    } catch (err) {
+      if (fs.existsSync(this.logPath))
+        this.warning = appendWarning(this.warning, `History file could not be read (${err.code ?? err.message}): PermaBan started with an empty store — scores and charts miss stored history.`);
+    }
 
     try {
       const st = JSON.parse(fs.readFileSync(this.statePath, 'utf8'));
@@ -154,7 +170,10 @@ export class EventStore {
       }
       const dSync = st.decisionSync;
       if (typeof dSync === 'string' && Number.isFinite(Date.parse(dSync))) this.lastFullDecisionSync = dSync;
-    } catch { /* no state yet */ }
+    } catch (err) {
+      if (fs.existsSync(this.statePath))
+        this.warning = appendWarning(this.warning, `Saved state could not be read (${err.code ?? err.message}): auto-bans, blocklists and pull watermarks restart fresh.`);
+    }
 
     // Re-apply the local deltas recorded by earlier launches.
     for (const e of this.events.values())
