@@ -68,7 +68,9 @@ export function sparkBars(daily, opts = {}) {
     else h = zeroMarkH;   // a muted stub above the baseline, not a hairline under the numbers
     const top = num2(axisBaseline - h);
     bars.push({ x, y: top, width: w, height: num2(h), fill: events > 0 ? BAR_FILL : ZERO_FILL, zero: events <= 0, day: d });
-    labels.push({ x: num2(x + 1), y: Math.max(topPad + 9.5, num2(axisBaseline - h - textGap)), label: d.eventsLabel ?? String(events), date: d.date });
+    // centred over the bar (CSS anchors these middle) so the first label never clips off the
+    // left edge and neighbours cannot run into each other the way a left/right-anchored row does
+    labels.push({ x: num2(x + w / 2), y: Math.max(topPad + 9.5, num2(axisBaseline - h - textGap)), label: d.eventsLabel ?? String(events), date: d.date });
   });
 
   const dateLabels = days.map((d, i) => ({ x: num2(4 + i * slotW + 1), y: AXIS_TEXT_Y, label: esc(String(d.date ?? '').slice(5)) }));

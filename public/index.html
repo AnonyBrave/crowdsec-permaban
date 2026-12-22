@@ -61,7 +61,7 @@
       <div class="kpis wide">
         <div class="card kpi"><span class="chip sky"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M8 8h8"/><path d="M8 12h8"/><path d="M8 16h5"/></svg></span>
           <p class="klab">Events stored</p><div class="big" id="statTotal">0</div>
-          <div class="hint muted"><a href="/export/events.ndjson" download>Download raw history (NDJSON, full JSON of every event)</a></div></div>
+          <div class="hint muted"><a class="dl" href="/export/events.ndjson" download title="Full JSON of every stored event, one object per line"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>Download raw history (NDJSON)</a></div></div>
 
         <div class="card kpi"><span class="chip amber"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 1 4.33 1 7.66-1a1 1 0 0 1 .67.01C20 4.5 22 6 22 9v4a1 1 0 0 1-1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg></span>
           <p class="klab">Candidates</p><div class="big" id="statCandidates">0</div></div>
@@ -78,16 +78,16 @@
           <div class="hint muted">added <span id="statBlockAdded">0</span> · unbanned <span id="statBlockUnbanned">0</span></div></div>
       </div>
 
+      <div class="chart card chart-full">
+        <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h9"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M8 6h4"/><path d="M8 10h5"/><path d="M8 14h6"/></svg>Events per day (last 14 days — sqrt scale)</h3>
+        <div class="chart-body"><svg id="sparkline" viewBox="0 0 560 92" preserveAspectRatio="xMidYMid meet"></svg></div>
+      </div>
+
       <div class="charts">
         <div class="chart card">
           <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15.759 6.68A9 9 0 1 0 23 13h-7z"/><circle cx="16" cy="4" r="2"/></svg>Recidivism among banned IPs</h3>
           <svg id="donut" viewBox="0 0 240 150" preserveAspectRatio="xMidYMid meet"></svg>
           <div class="legend"><span id="donutLegend"></span></div>
-        </div>
-
-        <div class="chart card wide">
-          <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h9"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M8 6h4"/><path d="M8 10h5"/><path d="M8 14h6"/></svg>Events per day (last 14 days — sqrt scale)</h3>
-          <div class="chart-body"><svg id="sparkline" viewBox="0 0 560 92" preserveAspectRatio="xMidYMid meet"></svg></div>
         </div>
 
         <div class="chart card">
@@ -103,7 +103,7 @@
     <!-- ── Candidates ────────────────────────────────────────────── -->
     <section id="view-candidates" class="view">
       <div class="toolbar">
-        <input id="filterCandidates" placeholder="Filter — IP, country, verdict…" title="The filter matches every column as the page shows it (grouped numbers and dd/mm/yyyy dates included)." />
+        <input id="filterCandidates" aria-label="Filter candidates" placeholder="Filter — IP, country, verdict…" title="The filter matches every column as the page shows it (grouped numbers and dd/mm/yyyy dates included)." />
         <span class="spacer"></span>
         <a href="/export/candidates.csv" download>Candidates CSV</a>
         <a href="/export/candidates.json" download>Candidates JSON</a>
@@ -114,6 +114,7 @@
         <th data-key="banCount" data-numeric>Bans</th><th data-key="firstSeen">First seen</th><th data-key="lastSeen">Last seen</th>
         <th data-key="reason">Verdict</th><th></th>
       </tr></thead><tbody id="candidateRows"></tbody></table>
+      <p class="grid-empty hidden" id="candidateEmpty" role="status"></p>
       <div class="pager" id="candidatePager"></div>   <!-- painted by paintPager(): batch-size select, "Loaded 1–x sur N", Load more -->
       <div class="sentinel" id="candidateSentinel"></div>   <!-- IntersectionObserver appends the next batch when this scrolls into view -->
     </section>
@@ -122,7 +123,7 @@
     <section id="view-banned" class="view">
       <div class="banner info banner-small" id="bannedBanner"></div>
       <div class="toolbar">
-        <input id="filterBanned" placeholder="Filter — IP, country, scenario, origin…" title="The filter matches every column as the page shows it (grouped numbers and dd/mm/yyyy dates included)." />
+        <input id="filterBanned" aria-label="Filter banned IPs" placeholder="Filter — IP, country, scenario, origin…" title="The filter matches every column as the page shows it (grouped numbers and dd/mm/yyyy dates included)." />
         <span class="spacer"></span>
         <a href="/export/banned.csv" download>Banned CSV</a>
         <a href="/export/banned.json" download>Banned JSON</a>
@@ -133,6 +134,7 @@
         <th data-key="score" data-numeric>Score</th><th data-key="createdAt">Created</th><th data-key="expiresAt">Expires</th>
         <th data-key="autoBannedByApp">By app</th><th></th>
       </tr></thead><tbody id="bannedRows"></tbody></table>
+      <p class="grid-empty hidden" id="bannedEmpty" role="status"></p>
       <div class="pager" id="bannedPager"></div>   <!-- painted by paintPager(): batch-size select, "Loaded 1–x sur N", Load more -->
       <div class="sentinel" id="bannedSentinel"></div>   <!-- IntersectionObserver appends the next batch when this scrolls into view -->
     </section>

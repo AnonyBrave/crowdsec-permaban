@@ -28,6 +28,7 @@ html[data-theme="light"] {
   --err-bg:#fee2e2;  --err-fg:#b91c1c;         /* red tint             */
   --shadow: 0 1px 2px 0 rgb(0 0 0 / .06);
   --focus-ring:#0284c7;        /* same hue as --accent, but readable on white cards */
+  --head:#f3f4f6;              /* opaque table header (sticky)            */
 }
 
 /* ── dark theme: deep navy page, slate cards (measured from the UI) ─── */
@@ -48,11 +49,23 @@ html[data-theme="dark"] {
   --err-bg:rgba(239,68,68,.15);  --err-fg:#f87171;
   --shadow: 0 1px 3px 0 rgb(2 6 23 / .6), inset 0 1px 0 0 rgb(255 255 255 / .04);
   --focus-ring:#7dd3fc;        /* sky-300: the deep accent would vanish on navy */
+  --head:#101823;              /* opaque table header: the dark --soft tint made solid */
 }
 
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }
 body { background: var(--bg); color: var(--text); font-family: var(--font-sans); font-size: 15px; line-height: 1.45; }
+
+/* Browser surfaces ship with the design, not the UA default: selection, caret and scrollbars all
+   come from the palette in both themes. */
+::selection { background: rgba(56,189,248,.32); }
+html[data-theme="light"] ::selection { background: rgba(2,132,197,.20); }
+html { caret-color: var(--accent); }
+* { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb { background: var(--line); border-radius: 8px; }
+*::-webkit-scrollbar-thumb:hover { background: var(--muted); }
 
 #app { display: grid; grid-template-columns: 272px 1fr; grid-template-rows: auto auto 1fr;
        grid-template-areas: "side top" "side banner" "side main"; min-height: 100vh; }
@@ -115,7 +128,7 @@ html[data-theme="light"] .seg3 button[aria-checked="true"]:hover, html[data-them
 .primary { background:var(--btn-bg, var(--accent)); color:var(--on-primary); border:0; padding:9px 14px; border-radius: var(--radius); box-shadow: var(--shadow); font-size:13.5px; }
 .primary:hover { filter:brightness(.86); } .primary:disabled{opacity:.5;cursor:default}
 html[data-theme="light"] .primary:hover { background:var(--p700); }
-.ghost, #blockSaveBtn, #testBtn, .mini, .toolbar a, .closebtn { border:1px solid var(--line); background:var(--card); color:var(--text); padding:8px 12px; font-size:13.5px; border-radius:var(--radius); box-shadow:var(--shadow); cursor:pointer; text-decoration:none; }
+.ghost, #blockSaveBtn, #testBtn, .mini, .toolbar a, .closebtn { border:1px solid var(--line); background:var(--card); color:var(--text); padding:8px 12px; font-size:13.5px; border-radius:var(--radius); cursor:pointer; text-decoration:none; }
 .toolbar a { white-space:nowrap; font-weight:500; } .toolbar a:hover, .ghost:hover { color:var(--accent); }
 
 .banner { grid-area: banner; margin:12px clamp(12px,3vw,32px) 0; padding:10px 14px; border-radius:.6rem; font-size:13.5px;
@@ -125,27 +138,35 @@ html[data-theme="light"] .primary:hover { background:var(--p700); }
 
 #views { grid-area: main; padding: clamp(14px, 3vw, 30px) clamp(12px, 3vw, 32px); max-width:1920px; overflow-y:auto; min-height:0; display:block; }
 .view { display:none; } .view.active{display:block}
+.view.active { animation:viewIn .2s ease-out both; }
+@keyframes viewIn { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:none; } }
+@media (prefers-reduced-motion: reduce) { .view.active { animation:none; } }
 section > * { margin-bottom:24px; }
 
 /* ── cards, panels & KPI grid (rounded-lg + shadow-sm + border pattern) ─── */
-.card { background:var(--card); border:1px solid var(--line); border-radius:var(--radius); box-shadow:var(--shadow); padding:18px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:18px; }
 .kpis.wide { display:grid; gap:16px; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
-.card.kpi { display:flex; flex-direction:column; align-items:center; text-align:center; gap:4px; transition:.2s; cursor:default; padding:18px 14px; }
-.card.kpi:hover { box-shadow:var(--shadow),0 4px 10px rgba(2,6,23,.25); transform:translateY(-1px); }
-.chip{ width:44px;height:44px;border-radius:9999px; display:flex;align-items:center;justify-content:center; margin-bottom:6px; }
+.card.kpi { display:flex; flex-direction:column; align-items:flex-start; text-align:left; gap:2px; transition:border-color .18s; cursor:default; padding:16px; }
+.card.kpi:hover { border-color:rgba(2,132,197,.45); }
+.chip{ width:38px;height:38px;border-radius:10px; display:flex;align-items:center;justify-content:center; margin-bottom:8px; }
 .chip svg{width:22px;height:22px} .chip.sky{background:rgba(56,189,248,.18);color:#38bdf8} .chip.sky2{background:rgba(2,132,197,.2);color:#7dd3fc}
 .chip.amber{background:rgba(245,158,11,.16);color:#fbbf24} .chip.red{background:rgba(239,68,68,.16);color:#ef4444} .chip.green{background:rgba(34,197,94,.15);color:#22c55e}
 html[data-theme="light"] .chip.sky{background:#e0f2fe;color:#0369a1} html[data-theme="light"] .chip.amber{background:#fef3c7;color:#b45309}
-.klab{margin:2px 0; font-size:12.5px; color:var(--muted); text-transform:none;}
+.klab{margin:0; font-size:12.5px; color:var(--muted); text-transform:none;}
 /* Tabular figures keep the KPI counters steady between cycles: with proportional digits, 266 094 → 273 738 visibly jumps
    width and the card twitches on every poll. */
-.big { margin:2px 0 4px; font-size:26px; font-weight:800; letter-spacing:-.03em; line-height:1.15; font-variant-numeric:tabular-nums; }
-.hint{margin-top:6px} .hint a{color:var(--accent)} .pdesc, p.hint, .hint.muted { margin:.4em 0 0; font-size:12px; color:var(--muted); line-height:1.35; }
+.big { margin:0 0 2px; font-size:28px; font-weight:800; letter-spacing:-.03em; line-height:1.15; font-variant-numeric:tabular-nums; }
+.hint{margin-top:auto; padding-top:6px} .hint a{color:var(--accent)} .pdesc, p.hint, .hint.muted { margin:.4em 0 0; font-size:12px; color:var(--muted); line-height:1.35; }
+/* The raw-history action names itself and stays quiet until hovered: an icon + label, no underline wall. */
+.hint a.dl { display:inline-flex; align-items:center; gap:6px; font-weight:600; text-decoration:none; }
+.hint a.dl svg { width:14px; height:14px; flex:none; }
+.hint a.dl:hover { text-decoration:underline; text-underline-offset:3px; }
 
 .charts { display:grid; gap:16px; grid-template-columns: repeat(auto-fit,minmax(300px,1fr)); align-items:start; }
-.chart.card.wide{ grid-column: 1 / -2; min-width:480px; } .chart-body{ margin-top:8px; background:rgba(2,6,23,.18); border-radius:.5rem; padding:8px;} html[data-theme=light] .chart-body{background:#f8fafc}
+.chart-full { margin-bottom:0; } .chart-body{ margin-top:8px; background:rgba(2,6,23,.18); border-radius:.5rem; padding:8px;} html[data-theme=light] .chart-body{background:#f8fafc}
 .chart h3 { margin:0 0 4px; font-size:15.5px; font-weight:700; color:var(--text); display:flex; align-items:center; gap:8px;}
 .chart h3 svg{width:20px;height:20px;color:var(--muted)} .chart svg{max-width:100%;height:auto}
+#sparkline { overflow:visible; }   /* first/last value labels sit centred on their bar, not clipped by the box */
 .legend{ margin-top:6px; font-size:12.5px; color:var(--muted);} .legend .lg.sw-rec{display:inline-block;width:10px;height:10px;border-radius:3px;background:#e8710a;margin-right:8px;}
 
 /* bar rows — chart panel pattern */
@@ -156,7 +177,10 @@ html[data-theme="light"] .chip.sky{background:#e0f2fe;color:#0369a1} html[data-t
 .bar b{font-size:13.5px;font-variant-numeric:tabular-nums} .bar .bans{ font-size:12px;color:var(--muted);}
 
 #donut text.cx { fill:#f8fafc; font-size:24px; font-weight:700;} #donut text.cx2{fill:#94a3b8;font-size:12px}
-#sparkline .ax, #sparkline text.ax { fill:#94a3b8; font-size:11px;} #sparkline .val, #sparkline text.val{fill:#cbd5e1;font-size:10.5px;text-anchor:end}
+#sparkline .ax, #sparkline text.ax { fill:#94a3b8; font-size:11px;} #sparkline .val, #sparkline text.val{fill:#cbd5e1;font-size:10.5px;text-anchor:middle}
+/* On the white card the near-white chart ink would vanish: the light theme re-tints every chart label. */
+html[data-theme="light"] #donut text.cx { fill:#0f172a; } html[data-theme="light"] #donut text.cx2 { fill:#64748b; }
+html[data-theme="light"] #sparkline text.ax { fill:#64748b; } html[data-theme="light"] #sparkline text.val { fill:#475569; }
 .base { stroke:#64748b; stroke-width:1; }
 
 /* ── toolbar (filter pill + export links) ───────── */
@@ -165,9 +189,11 @@ html[data-theme="light"] .chip.sky{background:#e0f2fe;color:#0369a1} html[data-t
 .toolbar input:focus{ outline:none; box-shadow:0 0 0 2px rgba(2,132,197,.28); } .toolbar a:hover{text-decoration:none}
 
 /* ── grids: rounded bordered panel w/ uppercase ths + pill verdict/tags (reference table) ─── */
-table.grid { width:100%; border-collapse:separate; border-spacing:0; background:var(--card); border:1px solid var(--line); border-radius:.5rem; box-shadow:var(--shadow); overflow:hidden;}
+table.grid { width:100%; border-collapse:separate; border-spacing:0; background:var(--card); border:1px solid var(--line); border-radius:var(--radius); overflow:hidden;}
 /* Footer strip under each grid (the reference UI's footer row): the window model loads one batch at a time, so a Banned list of 60k decisions stays responsive. */
 .pager { display:flex; align-items:center; gap:10px; margin-top:12px; padding:9px 14px; background:var(--card); border:1px solid var(--line); border-radius:.5rem; font-size:13px;}
+/* A grid with nothing to show says so instead of leaving a bare header over silence. */
+.grid-empty { margin:0; padding:26px 16px; border:1px dashed var(--line); border-top:0; border-radius:0 0 var(--radius) var(--radius); background:var(--card); color:var(--muted); font-size:13.5px; text-align:center; }
 .pager button { min-width:34px; padding:7px 10px; border-radius:.4rem; background:var(--soft); color:var(--text); border:1px solid var(--line); cursor:pointer; }
 .pager button:hover:not(:disabled) { color:var(--accent); border-color:rgba(2,132,197,.4);} .pager button:disabled{opacity:.45;cursor:default}
 .pager select{ width:auto; padding:6px 8px;} .pg-lbl{color:var(--muted)} .pg-range{font-family:var(--font-mono); color:var(--text)} .pg-page{margin-left:auto;color:var(--muted)}
@@ -176,22 +202,22 @@ table.grid { width:100%; border-collapse:separate; border-spacing:0; background:
 @keyframes fadeRow { from { opacity:0; transform:translateY(4px);} to { opacity:1; transform:none;} }
 .grid tbody tr.in { animation:fadeRow .22s ease-out both; }
 @media (prefers-reduced-motion: reduce) { .grid tbody tr.in { animation:none; } }
-table.grid thead{ background:var(--soft);} 
-table.grid th { padding:12px 24px; text-align:left; font-size:12.5px; font-weight:600; color:var(--muted); text-transform:none; white-space:nowrap; cursor:pointer;}
-table.grid td { padding:13px 24px; border-top:1px solid var(--line); font-size:13.5px; vertical-align:middle; }
+table.grid thead th { position:sticky; top:0; z-index:3; background:var(--head); }
+table.grid th { padding:10px 16px; text-align:left; font-size:12.5px; font-weight:600; color:var(--muted); text-transform:none; white-space:nowrap; cursor:pointer;}
+table.grid td { padding:10px 16px; border-top:1px solid var(--line); font-size:13.5px; vertical-align:middle; }
 table.grid tr:hover td{ background:rgba(148,163,184,.07);} 
 td.num{ text-align:right; font-variant-numeric:tabular-nums;} th[data-numeric]{text-align:left} .actions{text-align:right}
 .ind{font-size:12px;color:var(--accent)}
 .ip { color:var(--accent); cursor:pointer; text-decoration:underline dotted 1px; text-underline-offset:3px; font-family:var(--font-mono); }
 .verdict.ban{color:var(--ban);font-weight:600} .verdict.sug{color:var(--sug)} 
-.tag, .tag.ban, .tag.sug { display:inline-flex; align-items:center; padding:2px 10px; border-radius:9999px; font-size:12.5px; font-weight:600;}
+.tag, .tag.ban, .tag.sug { display:inline-flex; align-items:center; padding:2px 10px; border-radius:9999px; font-size:12.5px; font-weight:600; white-space:nowrap;}
 .tag{ background:rgba(148,163,184,.16); color:var(--text);} .tag.ban{background:rgba(2,132,197,.18);color:var(--accent)}
 .verdict.ban .tag.ban { background: var(--ban-bg,#b91c1c); } /* pill inherits row semantics below */
 html[data-theme=dark] .verdict.ban .tag.ban{ background:rgba(239,68,68,.20); color:#fca5a5;} html[data-theme=light] .verdict.ban .tag.ban{background:#fee2e2;color:#b91c1c}
 html[data-theme=dark] .tag.sug{ background:rgba(245,158,11,.16); color:#fcd34d;} html[data-theme=light] .tag.sug{background:#fef3c7;color:#b45309}
 /* Row actions stay quiet — flat, no border to compete with the table hairlines — but keep the shared control height so
    "Ban now" / "Unban" are as easy to hit as any button above them. */
-.mini, .closebtn { padding:7px 12px; font-size:13px; border-radius:.5rem; background:transparent; }
+.mini, .closebtn { padding:7px 12px; font-size:13px; border-radius:.5rem; background:transparent; white-space:nowrap; }
 button.mini:hover{ color:var(--accent); background:rgba(2,132,197,.1);} [data-unban]:hover,[data-ban]:hover{color:#ef4444;background:rgba(239,68,68,.09)}
 
 /* ── settings & blocklists cards (panel header strip + two-column grids) ───── */

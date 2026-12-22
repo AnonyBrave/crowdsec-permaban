@@ -213,8 +213,8 @@ $('autoBanToggle').addEventListener('change', async () => {
 // a new cycle restarts the window at the top of its order; `Load more` covers keyboard users and grids that fit one screen.
 const PAGE_SIZES = [1, 10, 25, 50, 100, 250];
 const grids = {
-  candidatesGrid: { rows: [], key: 'score', dir: -1, text: '', filter: 'filterCandidates', body: 'candidateRows', keys: ['_s'], loaded: 25, batch: 25, pager: 'candidatePager', sentinel: 'candidateSentinel' },
-  bannedGrid: { rows: [], key: 'createdAt', dir: -1, text: '', filter: 'filterBanned', body: 'bannedRows', keys: ['_s'], loaded: 25, batch: 25, pager: 'bannedPager', sentinel: 'bannedSentinel' },
+  candidatesGrid: { rows: [], key: 'score', dir: -1, text: '', filter: 'filterCandidates', body: 'candidateRows', empty: 'candidateEmpty', keys: ['_s'], loaded: 25, batch: 25, pager: 'candidatePager', sentinel: 'candidateSentinel' },
+  bannedGrid: { rows: [], key: 'createdAt', dir: -1, text: '', filter: 'filterBanned', body: 'bannedRows', empty: 'bannedEmpty', keys: ['_s'], loaded: 25, batch: 25, pager: 'bannedPager', sentinel: 'bannedSentinel' },
 };
 
 // Filter first (cheap), then sort the surviving rows — `sortRows` is stable, so ties keep the server's ranking. Only the
@@ -226,6 +226,13 @@ function renderGrid(name) {
   const total = visible.length;
   g.loaded = Math.min(g.batch, total);   // window restarts at the top — the first batch only
   $(g.body).innerHTML = visible.slice(0, g.loaded).map((x) => name === 'candidatesGrid' ? rowCandidate(x) : rowBanned(x)).join('');
+  // Empty state lives beside the tbody (a <tr> would be counted as a data row by the grid tests):
+  // a filtered-to-nothing grid says so, and so does a grid that has never seen a cycle.
+  if (g.empty) {
+    const e = $(g.empty);
+    e.textContent = g.text ? 'No rows match this filter.' : 'Nothing here yet — rows appear once the first cycle lands.';
+    if (total > 0) e.classList.add('hidden'); else e.classList.remove('hidden');
+  }
   for (const th of document.querySelectorAll(`#${name} th[data-key]`))
     th.querySelector('.ind').textContent = th.dataset.key === g.key ? (g.dir < 0 ? ' ▼' : ' ▲') : '';
   paintPager(name, total);   // range label + Load more + batch-size select as markup.
