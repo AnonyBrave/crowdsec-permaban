@@ -405,13 +405,15 @@ export class Pipeline {
         await this.notify('PermaBan — new candidate(s)', text);
       }
 
-      // External bans: decisions the CrowdSec Web UI (or a human) created that PermaBan did not issue — the app's own
-      // scenarios are excluded. Announced on incremental cycles only: a full pull re-reads the whole listing, and
-      // announcing every stored ban would bury the channel. One message per ban, or a single grouped alert past
-      // EXTERNAL_BAN_GROUP_THRESHOLD. The notify seam already logs a failing webhook, so a dead notifier never stalls a cycle.
+      // External bans: decisions CrowdSec (or a human) created that PermaBan did not issue — the app's own
+      // scenarios are excluded. Announced on incremental cycles only: a full resync re-reads everything, and
+      // announcing every stored ban would bury the channel. Expired rows never announce — a delta pull delivers
+      // bans that lapsed since the last one, and a lapse is not a new ban. One message per ban, or a single
+      // grouped alert past EXTERNAL_BAN_GROUP_THRESHOLD. The notify seam already logs a failing webhook, so a dead
+      // notifier never stalls a cycle.
       if (!full) {
         const external = events.filter((e) => e.kind === 'decision' && e.decisionType === 'ban'
-          && (e.decisionAction ?? '') !== 'unban' && !ownScenarios.has(e.scenario ?? ''));
+          && (e.decisionAction ?? '') !== 'unban' && !e.expired && !ownScenarios.has(e.scenario ?? ''));
         if (external.length > 0) {
           const lines = external.map((d) => `${banEmoji(d.duration)} ${d.ip} — ${d.scenario || '(no scenario)'} — ${d.duration || '?'}${d.country ? ` — ${d.country}` : ''}`);
           for (const d of external) this.log(`EXTERNAL BAN ${d.ip} — ${d.scenario || '(no scenario)'} (${d.duration || '?'})`);

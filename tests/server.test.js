@@ -1,4 +1,4 @@
-// End-to-end smoke test of the web edition: spawn `node server.js` against a mock CrowdSec Web UI, drive real
+// End-to-end smoke test of the web edition: spawn `node server.js` against a mock CrowdSec LAPI, drive real
 // cycles through HTTP, and check what a user sees — state endpoint, SSE stream, one-click Ban/Unban, settings
 // round-trip through encrypted credentials, static UI files, clean shutdown.
 import test from 'node:test';
@@ -10,16 +10,16 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { SettingsStore } from '../core/settings.js';
+import { mockLapi, isoHoursFromNow, alert, decision } from './lapi-mock.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_JS = path.join(HERE, '..', 'server.js');
 
 const ALERT_IP = '203.0.1.13';                       // foreign recidivist: 50 events + 3 bans → score 1650
-const CREDS = { username: 'u', password: 'p' };
-const BASIC = Buffer.from(`${CREDS.username}:${CREDS.password}`).toString('base64');
+const CREDS = { lapiMachine: 'u', lapiPassword: 'p', lapiBouncerKey: 'bk' };
 
 const FULL_SETTINGS = {
-  baseUrl: '', pollIntervalSeconds: 60, webUiLookbackHours: 168, safeCountries: ['FR'], autoBanEnabled: true,
+  lapiUrl: '', pollIntervalSeconds: 60, webUiLookbackHours: 168, safeCountries: ['FR'], autoBanEnabled: true,
   permanentDuration: '876000h', banScenario: 'manual/web-ui', banReasonPrefix: 'permaban',
   historyRetentionDays: 90, notificationsEnabled: true, startMinimized: true, initialized: false,
   // The server e2e tests keep the imported list off — no real download in a test, and mock bans stay exactly rule-bans.
@@ -28,79 +28,16 @@ const FULL_SETTINGS = {
     eventWeight: 1, scenarioWeight: 100, banWeight: 500, safeCountryBanEnabled: true, safeCountryBanScore: 2500 },
 };
 
-// A stand-in for the nginx-protected CrowdSec Web UI: Basic auth on every request, paged alerts/decisions,
-// POST ban (adds a live decision), DELETE unban (removes it). Tracks what PermaBan asked for. The three seed
-// bans are all expired, so the IP starts out as a candidate with no active ban.
-function mockWebUi() {
-  const decisions = [
-    { id: 10, value: ALERT_IP, created_at: '2026-11-03T09:00:00.000Z', expired: true,
-      detail: { type: 'ban', action: 'ban', origin: 'crowdsec', expiration: '2026-11-04T09:00:00.000Z' } },
-    { id: 11, value: ALERT_IP, created_at: '2026-11-02T09:00:00.000Z', expired: true,
-      detail: { type: 'ban', action: 'ban', origin: 'crowdsec', expiration: '2026-11-03T09:00:00.000Z' } },
-    { id: 12, value: ALERT_IP, created_at: '2026-11-01T09:00:00.000Z', expired: true,
-      detail: { type: 'ban', action: 'ban', origin: 'crowdsec', expiration: '2026-11-02T09:00:00.000Z' } },
-  ];
-  const alerts = [{ id: 1, created_at: '2026-11-05T09:00:00.000Z', scenario: 'ssh:bfs', events_count: 50,
-    source: { ip: ALERT_IP, cn: 'US' } }];
-  const bans = [];   // POST bodies PermaBan sent, in order
-  let nextId = 100;  // ban #1 gets id 100, ban #2 gets 101 — the test asserts on these
+// The end-to-end fixture, served by the shared mock LAPI (tests/lapi-mock.js): one alert on ALERT_IP (50 events)
+// plus 3 expired seed bans — the IP starts out as a recidivist candidate (score 1650) with no active ban. Alert
+// stamps anchor to "now" so the 168 h first-run window and the 14-day chart window always hold them.
+const e2eMock = () => mockLapi({
+  machine: 'u', password: 'p', bouncerKey: 'bk',
+  alerts: [alert(1, isoHoursFromNow(-48), { scenario: 'ssh:bfs', events_count: 50, source: { ip: ALERT_IP, cn: 'US' } })],
+  expired: [10, 11, 12].map((id, i) => decision(id, ALERT_IP, `-${(3 - i) * 24}h`, { scenario: 'crowdsecurity/ssh-bf', origin: 'crowdsec' })),
+});
 
-  const json = (res, status, doc) => {
-    res.writeHead(status, { 'content-type': 'application/json' });
-    res.end(JSON.stringify(doc));
-  };
-  const paged = (res, data) => json(res, 200, {
-    pagination: { page: 1, page_size: 200, total_items: data.length, total_pages: 1 }, data,
-  });
-
-  const server = http.createServer((req, res) => {
-    const url = new URL(req.url, 'http://localhost');
-    if (req.headers.authorization !== `Basic ${BASIC}`)
-      return json(res, 401, { unauthorized: true });   // nginx Basic layer: nothing gets through without creds
-
-    if (url.pathname === '/api/auth/status') return json(res, 200, { connected: true });
-
-    const del = /^\/api\/decisions\/(\d+)$/.exec(url.pathname);
-    if (del && req.method === 'DELETE') {
-      const id = Number(del[1]);
-      const before = decisions.length;
-      for (let i = decisions.length - 1; i >= 0; i--) if (decisions[i].id === id) decisions.splice(i, 1);
-      return json(res, 200, { nbDeleted: before - decisions.length });
-    }
-
-    const collect = (handler) => {
-      const chunks = [];
-      req.on('data', (c) => chunks.push(c));
-      req.on('end', () => handler(JSON.parse(Buffer.concat(chunks).toString('utf8'))));
-    };
-
-    if (url.pathname === '/api/decisions' && req.method === 'POST') {
-      return collect((body) => {
-        bans.push(body);
-        const id = nextId++;
-        decisions.push({ id, value: body.ip, created_at: new Date().toISOString(), expired: false,
-          detail: { type: 'ban', action: 'ban', origin: 'local', expiration: null } });
-        json(res, 200, { result: [id] });
-      });
-    }
-
-    if (url.pathname === '/api/alerts') return paged(res, alerts);
-    if (url.pathname === '/api/decisions')
-      return paged(res, decisions.filter((d) => url.searchParams.get('include_expired') === 'true' || !d.expired));
-
-    json(res, 404, { not_found: true });
-  });
-
-  return new Promise((resolve) => server.listen(0, () => resolve({
-    port: server.address().port, bans,
-    // Drop keep-alive sockets (Node's fetch pool keeps them open), then close with a safety valve.
-    close: () => new Promise((res) => {
-      server.closeAllConnections?.();
-      server.close(() => res());
-      setTimeout(() => res(), 1000);
-    }),
-  })));
-}
+const banPosts = (mock) => mock.hits.filter((h) => h.url === '/v1/alerts' && h.method === 'POST');   // manual-alert batches, in order
 
 // Spawn the app server and learn the port it actually listens on (PERMABAN_PORT=0 → ephemeral,
 // PERMABAN_START_PAUSED=1 so this test drives every cycle itself through /api/refresh).
@@ -160,9 +97,9 @@ async function waitFor(fn, ms, message) {
 
 test('Server_EndToEnd_Refresh_Ban_Unban_AndSse', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perma-server-'));
-  const mock = await mockWebUi();
+  const mock = await e2eMock();
   // The settings file the server loads: credentials go through the encrypted side file (the DPAPI stand-in).
-  new SettingsStore(dir).save({ ...FULL_SETTINGS, baseUrl: `http://127.0.0.1:${mock.port}`, ...CREDS });
+  new SettingsStore(dir).save({ ...FULL_SETTINGS, lapiUrl: mock.url, ...CREDS });
 
   const { child, port, out } = await startServer(dir);
   const sse = await openSse(port);
@@ -175,7 +112,7 @@ test('Server_EndToEnd_Refresh_Ban_Unban_AndSse', async () => {
     assert.equal(state.mode, 'read-write');
     assert.equal(path.resolve(state.dataDir), dir);
     // Credentials came back from the encrypted file: a missing password would make every mock request answer 401.
-    assert.equal(state.settings.username, CREDS.username);
+    assert.equal(state.settings.lapiMachine, CREDS.lapiMachine);
 
     // Static UI files are served.
     const html = await (await fetch(`http://127.0.0.1:${port}/`)).text();
@@ -185,7 +122,7 @@ test('Server_EndToEnd_Refresh_Ban_Unban_AndSse', async () => {
 
     // Cycle 1 is the baseline: the foreign recidivist gets an immediate permanent ban, with no notification storm.
     const r1 = await postJson(port, '/api/refresh');
-    assert.equal(r1.connected, true);                        // Basic auth accepted by the mock
+    assert.equal(r1.connected, true);                        // machine login accepted by the mock
     assert.equal(r1.newEvents, 4);                           // 1 alert + 3 decisions ingested
     assert.equal(r1.candidates.length, 1);
     assert.equal(r1.candidates[0].ip, ALERT_IP);
@@ -194,9 +131,14 @@ test('Server_EndToEnd_Refresh_Ban_Unban_AndSse', async () => {
     assert.equal(r1.candidates[0].action, 'auto-ban');
     assert.match(r1.candidates[0].reason, /recidivist \(3 bans\)/);
 
-    const ban = mock.bans[0];
-    assert.deepEqual(ban, { ip: ALERT_IP, duration: '876000h', type: 'ban',
-      reason: 'permaban: recidivist (3 bans)', scenario: 'manual/web-ui' });
+    // The ban went out as one manual alert carrying one decision — the `cscli decisions add` shape.
+    assert.equal(banPosts(mock).length, 1, 'one manual-alert batch went out');
+    const ban = banPosts(mock)[0].body[0];
+    assert.equal(ban.scenario, 'manual/web-ui');
+    assert.equal(ban.message, 'permaban: recidivist (3 bans)');
+    assert.equal(ban.simulated, false);
+    assert.deepEqual(ban.source, { scope: 'ip', value: ALERT_IP });
+    assert.deepEqual(ban.decisions[0], { type: 'ban', duration: '876000h', value: ALERT_IP, origin: 'cscli', scenario: 'manual/web-ui', scope: 'ip' });
     assert.ok(r1.autoBansIssued === 1);
     // The card shows the persisted lifetime count, not just this cycle: the server sends it in every cycle result.
     assert.equal(r1.autoBansTotal, 1);
@@ -207,7 +149,7 @@ test('Server_EndToEnd_Refresh_Ban_Unban_AndSse', async () => {
     assert.equal(r2.banned.length, 1);
     assert.equal(r2.banned[0].ip, ALERT_IP);
     assert.equal(r2.banned[0].autoBannedByApp, true);
-    assert.equal(mock.bans.length, 1);
+    assert.equal(banPosts(mock).length, 1);
 
     // Cycles stream live to the browser over SSE: frames carry their payload under `data`.
     const cycles = await waitFor(() => sse.frames.filter((f) => f.event === 'cycle').length >= 2 &&
@@ -220,11 +162,12 @@ test('Server_EndToEnd_Refresh_Ban_Unban_AndSse', async () => {
     assert.equal(cycles[1].data.banned[0].ip, ALERT_IP);            // cycle 2: it is in the Banned view
 
     // Mid-cycle progress frames: the server forwards each pipeline `progress(...)` call as its own SSE frame, so a browser
-    // opened on a long first import watches it advance. The mock answers page 1/1, and the rule auto-ban plus the closing
-    // duration line always fire.
-    const prog = await waitFor(() => sse.frames.filter((f) => f.event === 'progress').length >= 3 &&
+    // opened on a long first import watches it advance. Both source lines (the 7-day alerts window, the full decision
+    // resync), the rule auto-ban and the closing duration line always fire.
+    const prog = await waitFor(() => sse.frames.filter((f) => f.event === 'progress').length >= 4 &&
       sse.frames.filter((f) => f.event === 'progress'), 8000, 'no SSE progress frames during the cycle');
-    assert.ok(prog.some((f) => /^Fetching \/api\/alerts: page 1\/1, \d+ row\(s\) so far\.$/.test(f.data.line)));
+    assert.ok(prog.some((f) => /^Alerts: 1 row\(s\) since 168h\.$/.test(f.data.line)), `no alerts line: ${JSON.stringify(prog.map((f) => f.data.line))}`);
+    assert.ok(prog.some((f) => /^Decisions: full resync — 0 active, 3 expired\.$/.test(f.data.line)), 'no decisions line');
     assert.ok(prog.some((f) => f.data.line.startsWith('Auto-banning candidate')));
     assert.match(prog[prog.length - 1].data.line, /^Cycle finished in \d+(\.\d)? s\.$/);
     assert.ok(prog.every((f) => Date.parse(f.data.at) > 0), 'every progress frame carries its own timestamp');
@@ -238,7 +181,7 @@ test('Server_EndToEnd_Refresh_Ban_Unban_AndSse', async () => {
     const r3 = await postJson(port, '/api/refresh');
     assert.equal(r3.banned.filter((b) => b.id === 100).length, 0);   // expired locally, gone from the Banned view
     assert.ok(r3.candidates.some((c) => c.ip === ALERT_IP));         // unbanned → candidate again
-    assert.equal(mock.bans.length, 2);                               // and the rule bans it once more
+    assert.equal(banPosts(mock).length, 2);                           // and the rule bans it once more
 
     // Master auto-ban switch applies instantly, without Save: unban ban #2 (id 101), then a cycle must suggest only.
     const off = await postJson(port, '/api/autoban', { enabled: false });
@@ -250,7 +193,7 @@ test('Server_EndToEnd_Refresh_Ban_Unban_AndSse', async () => {
     assert.equal(r4.candidates[0].ip, ALERT_IP);
     assert.equal(r4.candidates[0].action, 'suggest');
     assert.match(r4.candidates[0].reason, /auto-ban disabled/);
-    assert.equal(mock.bans.length, 2);                                // nothing new hits the Web UI
+    assert.equal(banPosts(mock).length, 2);                            // nothing new hits the LAPI
 
     // The activity log carries the same lines the WPF tray app writes, newest first.
     const after = await getJson(port, '/api/state');
@@ -263,8 +206,8 @@ test('Server_EndToEnd_Refresh_Ban_Unban_AndSse', async () => {
     const health = await getJson(port, '/healthz');
     assert.equal(health.ok, true);
     assert.equal(health.mode, 'read-write');
-    assert.equal(health.connected, true);            // the mock Web UI answered the most recent cycle
-    assert.ok(health.totalEvents >= 5);              // alert + 3 seed bans + ban #1 fetched as a live decision (ban #2 was unbanned before any cycle ingested it)
+    assert.equal(health.connected, true);            // the mock LAPI answered the most recent cycle
+    assert.ok(health.totalEvents >= 5);              // alert + 3 seed bans + ban #1 + ban #2 — which the delta stream reported as an expired row (created and unbanned between two polls)
     assert.ok(Date.parse(health.at) > 0);            // a real timestamp
 
     // The per-IP profile viewer: score from history plus every stored event with its full raw JSON.
@@ -272,10 +215,10 @@ test('Server_EndToEnd_Refresh_Ban_Unban_AndSse', async () => {
     assert.equal(prof.ok, true);
     assert.equal(prof.profile.ip, ALERT_IP);
     assert.equal(prof.profile.eventCount, 50);       // the alert's events_count, summed per IP
-    assert.equal(prof.profile.banCount, 4);          // 3 seed bans + ban #1 ingested as a live decision; ban #2 was unbanned before any cycle fetched it
-    assert.equal(prof.autoBannedByApp, false);       // ban #2 was unbanned → the app-ban state is cleared
+    assert.equal(prof.profile.banCount, 5);          // 3 seed bans + ban #1 + ban #2 — the latter arrived as an expired row: created and unbanned between two polls, the stream reports the lapse and the store keeps the history
+    assert.equal(prof.autoBannedByApp, false);       // both app bans were unbanned → the app-ban state is cleared
     const alertRaw = prof.events.find((e) => e.kind === 'alert');
-    assert.equal(alertRaw.raw.events_count, 50);     // the JSON as the Web UI API sent it
+    assert.equal(alertRaw.raw.events_count, 50);     // the JSON as the LAPI sent it
     assert.equal(prof.profile.country, 'US');
 
     // A profile for an IP nothing is stored about answers empty, not a crash; no ip → 400.
@@ -324,8 +267,8 @@ test('Server_EndToEnd_Refresh_Ban_Unban_AndSse', async () => {
 // The settings form round-trips: POST /api/settings persists them (credentials never in the JSON file).
 test('Server_SettingsRoundTrip', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perma-settings-'));
-  const mock = await mockWebUi();
-  new SettingsStore(dir).save({ ...FULL_SETTINGS, baseUrl: `http://127.0.0.1:${mock.port}`, ...CREDS });
+  const mock = await e2eMock();
+  new SettingsStore(dir).save({ ...FULL_SETTINGS, lapiUrl: mock.url, ...CREDS });
 
   const { child, port } = await startServer(dir);
   try {
@@ -353,7 +296,7 @@ test('Server_SettingsRoundTrip', async () => {
 
     const raw = fs.readFileSync(path.join(dir, 'settings.json'), 'utf8');
     assert.match(raw, /"notifyWebhookUrl": "https:\/\/ntfy\.sh\/my-topic"/);
-    assert.match(raw, /"username": ""/);                        // credentials stay in the encrypted side file
+    assert.match(raw, /"lapiPassword": ""/);                     // credentials stay in the encrypted side file
     assert.ok(fs.existsSync(path.join(dir, 'credentials.enc')) && fs.existsSync(path.join(dir, 'key.bin')));
 
     child.kill();
@@ -370,12 +313,13 @@ test('Server_SettingsRoundTrip', async () => {
 // With no settings.json at all, PERMABAN_* seeds everything; a cycle then talks to the mock with those credentials.
 test('Server_EnvSeedsTheFirstRunAndNothingElseAfterwards', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perma-envseed-'));
-  const mock = await mockWebUi();
+  const mock = await e2eMock();
 
   const seedEnv = {
-    PERMABAN_BASE_URL: `http://127.0.0.1:${mock.port}`,
-    PERMABAN_USERNAME: CREDS.username,
-    PERMABAN_PASSWORD: CREDS.password,
+    PERMABAN_LAPI_URL: `http://127.0.0.1:${mock.port}`,
+    PERMABAN_LAPI_MACHINE: CREDS.lapiMachine,
+    PERMABAN_LAPI_PASSWORD: CREDS.lapiPassword,
+    PERMABAN_LAPI_BOUNCER_KEY: CREDS.lapiBouncerKey,
     PERMABAN_WEBHOOK_URL: 'https://ntfy.sh/permaban-test',
     PERMABAN_POLL_SECONDS: '45',
     PERMABAN_BLOCKLIST_ENABLED: '1',
@@ -389,8 +333,8 @@ test('Server_EnvSeedsTheFirstRunAndNothingElseAfterwards', async () => {
   const { child, port } = await startServer(dir, seedEnv);
   try {
     const state = await getJson(port, '/api/state');
-    assert.equal(state.settings.baseUrl, `http://127.0.0.1:${mock.port}`);
-    assert.equal(state.settings.username, CREDS.username);       // credentials have no place in settings.json → env keeps seeding them
+    assert.equal(state.settings.lapiUrl, `http://127.0.0.1:${mock.port}`);
+    assert.equal(state.settings.lapiMachine, CREDS.lapiMachine);   // credentials have no place in settings.json → env keeps seeding them
     assert.equal(state.settings.pollIntervalSeconds, 45);
     assert.equal(state.settings.notifyWebhookUrl, 'https://ntfy.sh/permaban-test');
 
@@ -405,7 +349,7 @@ test('Server_EnvSeedsTheFirstRunAndNothingElseAfterwards', async () => {
 
     const seededLine = state.activity.find((a) => a.line.startsWith('Settings seeded from environment'));
     assert.ok(seededLine, 'the launch did not say what it seeded');
-    for (const k of ['baseUrl', 'username', 'password', 'notifyWebhookUrl', 'pollIntervalSeconds',
+    for (const k of ['lapiUrl', 'lapiMachine', 'lapiPassword', 'lapiBouncerKey', 'notifyWebhookUrl', 'pollIntervalSeconds',
       'blocklists[0].url', 'blocklists[0].banScenario', 'blocklists[0].enabled', 'blocklists[0].refreshMinutes', 'blocklists[0].unbanMinutes', 'blocklists[0].capPerCycle'])
       assert.ok(seededLine.line.includes(k), `${k} is missing from the seed line`);
 
@@ -420,7 +364,7 @@ test('Server_EnvSeedsTheFirstRunAndNothingElseAfterwards', async () => {
     assert.equal(r.blocklists[0].url, 'https://example.test/abuseipdb-s100-3d.ipv4');   // per-list detail reports the row that tried and its status
     assert.equal(r.blocklists[0].skip, 'fetch failed');
     assert.equal(r.blocklistTracked, 0);
-    assert.equal(mock.bans.length, 1);                            // the one ban this cycle issued is the rule auto-ban
+    assert.equal(banPosts(mock).length, 1);                            // the one ban this cycle issued is the rule auto-ban
 
     // Save writes settings.json; after that the env vars are ignored — the UI's own values win on next launch.
     const saved = await postJson(port, '/api/settings', { pollIntervalSeconds: 90, notifyWebhookUrl: '' });
@@ -445,7 +389,7 @@ test('Server_EnvSeedsTheFirstRunAndNothingElseAfterwards', async () => {
 
     // Settings saved → the file wins from now on; credentials went to the encrypted side file at that Save.
     const raw = fs.readFileSync(path.join(dir, 'settings.json'), 'utf8');
-    assert.match(raw, /"username": ""/);                          // never in settings.json
+    assert.match(raw, /"lapiPassword": ""/);                       // never in settings.json
     assert.ok(fs.existsSync(path.join(dir, 'credentials.enc')));  // and now they live encrypted on the volume
     assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8')).pollIntervalSeconds, 90);
 
@@ -459,25 +403,26 @@ test('Server_EnvSeedsTheFirstRunAndNothingElseAfterwards', async () => {
 // A compose file that sets only the URL must not invent a poll interval: empty env vars leave the defaults alone.
 test('Server_EnvSeedIgnoresEmptyValuesAndKeepsDefaults', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perma-emptyenv-'));
-  const mock = await mockWebUi();
+  const mock = await e2eMock();
 
   const { child, port } = await startServer(dir, {
-    PERMABAN_BASE_URL: `http://127.0.0.1:${mock.port}`,
-    PERMABAN_USERNAME: CREDS.username,
-    PERMABAN_PASSWORD: CREDS.password,
+    PERMABAN_LAPI_URL: `http://127.0.0.1:${mock.port}`,
+    PERMABAN_LAPI_MACHINE: CREDS.lapiMachine,
+    PERMABAN_LAPI_PASSWORD: CREDS.lapiPassword,
+    PERMABAN_LAPI_BOUNCER_KEY: CREDS.lapiBouncerKey,
     PERMABAN_WEBHOOK_URL: '',      // explicitly empty in the compose file
     PERMABAN_POLL_SECONDS: '',
   });
 
   try {
     const state = await getJson(port, '/api/state');
-    assert.equal(state.settings.baseUrl, `http://127.0.0.1:${mock.port}`);
+    assert.equal(state.settings.lapiUrl, `http://127.0.0.1:${mock.port}`);
     assert.equal(state.settings.pollIntervalSeconds, 60);      // the default survives an empty env var
     assert.equal(state.settings.notifyWebhookUrl, '');
 
     const seededLine = state.activity.find((a) => a.line.startsWith('Settings seeded from environment'));
     assert.ok(seededLine, 'the launch did not say what it seeded');
-    for (const k of ['baseUrl', 'username', 'password'])
+    for (const k of ['lapiUrl', 'lapiMachine', 'lapiPassword', 'lapiBouncerKey'])
       assert.ok(seededLine.line.includes(k), `${k} is missing from the seed line`);
     for (const k of ['pollIntervalSeconds', 'notifyWebhookUrl'])
       assert.ok(!seededLine.line.includes(k), `${k} was seeded from an empty env var`);
@@ -498,31 +443,20 @@ test('Server_EnvSeedIgnoresEmptyValuesAndKeepsDefaults', async () => {
 test('Server_InspectReportsChartGeometryAndShortScenarioNames', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perma-inspect-'));
 
-  // Mock Web UI with one prefixed vendor scenario (events_count > the E2E alert's 50, so it is the top row).
-  const j = (res, status, doc) => { res.writeHead(status, { 'content-type': 'application/json', connection: 'close' }); res.end(JSON.stringify(doc)); };
-  const mockServer = http.createServer((req, res) => {
-    if (req.headers.authorization !== `Basic ${BASIC}`) return j(res, 401, {});
-    const p = new URL(req.url, 'http://x').pathname;
-    if (p === '/api/auth/status') return j(res, 200, { connected: true });
-    if (p === '/api/decisions' && req.method === 'POST') {   // the app's ban POST must answer like the real Web UI
-      const chunks = [];
-      req.on('data', (c) => chunks.push(c));
-      req.on('end', () => j(res, 200, { result: [91] }));
-      return;
-    }
-    // The chart window is the last 14 days from the cycle's own `at` (today on a live server), so the fixture dates are
-    // anchored to the current day — a 2026-11-05 fixture fell out of the window as time passed and the spike bar vanished.
-    const recent = (n) => new Date(Date.now() - n * 86400000).toISOString();
-    const data = p === '/api/alerts'
-      ? [{ id: 41, created_at: recent(2), scenario: 'ssh:bfs', events_count: 50, source: { ip: ALERT_IP, cn: 'US' } },
-         { id: 42, created_at: recent(2), scenario: 'crowdsecurity:sshd-max', events_count: 300, source: { ip: '198.51.100.7', cn: 'US' } }]
-      : [];
-    j(res, 200, { pagination: { page: 1, page_size: 200, total_items: data.length, total_pages: 1 }, data });
+  // A tiny in-process mock LAPI with one prefixed vendor scenario (events_count > the E2E alert's 50, so it is the
+  // top row). The chart window is the last 14 days from the cycle's own `at` (today on a live server), so the fixture
+  // stamps anchor to the current day — a fixed 2026-11-05 date fell out of the window as time passed and the spike
+  // bar vanished.
+  const mock = await mockLapi({
+    machine: 'u', password: 'p', bouncerKey: 'bk',
+    alerts: [
+      alert(41, isoHoursFromNow(-48), { scenario: 'ssh:bfs', events_count: 50, source: { ip: ALERT_IP, cn: 'US' } }),
+      alert(42, isoHoursFromNow(-48), { scenario: 'crowdsecurity:sshd-max', events_count: 300, source: { ip: '198.51.100.7', cn: 'US' } }),
+    ],
   });
-  const portMock = await new Promise((r) => mockServer.listen(0, () => r(mockServer.address().port)));
 
   const { child, port } = await startServer(dir, {
-    PERMABAN_BASE_URL: `http://127.0.0.1:${portMock}`, PERMABAN_USERNAME: CREDS.username, PERMABAN_PASSWORD: CREDS.password,
+    PERMABAN_LAPI_URL: mock.url, PERMABAN_LAPI_MACHINE: 'u', PERMABAN_LAPI_PASSWORD: 'p', PERMABAN_LAPI_BOUNCER_KEY: 'bk',
   });
 
   try {
@@ -572,8 +506,7 @@ test('Server_InspectReportsChartGeometryAndShortScenarioNames', async () => {
     assert.ok(plain && plain.full === 'ssh:bfs', `shortScenario touched ${JSON.stringify(plain)}`);
   } finally {
     child.kill();
-    mockServer.closeAllConnections?.();
-    await new Promise((r) => { mockServer.close(() => r()); setTimeout(r, 1000); });
+    await mock.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -582,8 +515,8 @@ test('Server_InspectReportsChartGeometryAndShortScenarioNames', async () => {
 // two polls gets exactly one frame (`hello`) plus whatever `/api/state` answered, so both must carry the last snapshot.
 test('Server_FreshPagePaintsFromStateAndSseHello', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perma-load-'));
-  const mock = await mockWebUi();
-  new SettingsStore(dir).save({ ...FULL_SETTINGS, baseUrl: `http://127.0.0.1:${mock.port}`, ...CREDS });
+  const mock = await e2eMock();
+  new SettingsStore(dir).save({ ...FULL_SETTINGS, lapiUrl: mock.url, ...CREDS });
 
   const { child, port, out } = await startServer(dir);
   try {

@@ -1,14 +1,36 @@
-// Client for the CrowdSec Web UI HTTP API (TheDuffman85/crowdsec-web-ui), mirroring
-// src/PermaBan.Core/Sources/CrowdSecSource.cs: one nginx HTTP Basic layer on every request, paged reads
-// (page_size clamped to 200 by the server), POST /api/decisions for bans, DELETE for unbans.
-import { Buffer } from 'node:buffer';
+// Client for CrowdSec's LAPI (the API server on :8080, no nginx/Web UI layer), replacing the former
+// TheDuffman85/crowdsec-web-ui client. Two credentials do the work: a machine (POST /v1/watchers/login →
+// Bearer token, 1 h TTL) for alerts + decisions writes, and a bouncer API key (X-Api-Key) for the decisions
+// reads — a machine token gets 403 on the decision listing, which is what the bouncer key exists for.
+//
+// Sync shape, verified live against CrowdSec 6.x:
+//   • alerts  — GET /v1/alerts?since=<Go duration>&limit=0&simulated=false&include_capi=false answers the whole
+//     window at once (no pagination). `since` is a Go duration, never an ISO stamp. An empty list answers null.
+//   • decisions — GET /v1/decisions/stream keeps its cursor server-side, per bouncer: a plain pull is the delta
+//     since the last successful one, `?startup=true` resyncs everything. Rows carry the REMAINING time in
+//     `duration` (negative once past expiry) and no creation stamp — expiresAt is computed from the remainder,
+//     ingest time stands in for ts. The `deleted` array (expired since the last pull) maps as unban rows so
+//     nothing reads them as live bans.
+//   • bans — POST /v1/alerts with one manual-alert object per IP (the `cscli decisions add` shape); unbans are
+//     DELETE /v1/decisions/{id}, where a gone id answering 500 "doesn't exist" is the idempotent success.
+import { readFileSync } from 'node:fs';
+import { parseDurationHours, goDurationFromMs } from './format.js';
 
 export class SourceAuthException extends Error {}
 export class SourceException extends Error {}
 
-const PAGE_SIZE = 200;   // API clamps page_size to 10..200
-const MAX_PAGES = 1000;  // safety valve, same as the C# client
 const TIMEOUT_MS = 60_000;
+const OVERLAP_MS = 24 * 3600 * 1000;   // the alerts watermark is pushed back one day: duplicate rows dedup, gaps never open
+const FIRST_RUN_SINCE = '168h';        // parity with the Web UI era's 7-day cache
+const MAX_BAN_ROWS = 5000;             // findActiveBans sanity cap: above it the answer is "unknown", never a wrong "no"
+
+// LAPI rejects any User-Agent without exactly one '/' (verified live) — spell it from the app's own version.
+const USER_AGENT = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    return `crowdsec-permaban/${pkg.version ?? '1.0'}`;
+  } catch { return 'crowdsec-permaban/1.0'; }
+})();
 
 const truncate = (s, max) => (!s || s.length <= max ? s : s.slice(0, max) + '…');
 
@@ -20,176 +42,207 @@ function normalizeCountry(code) {
 }
 
 export class CrowdSecSource {
-  constructor(baseUrl, username, password) {
-    if (!baseUrl || !String(baseUrl).trim()) throw new SourceException('BaseUrl is required.');
-    this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+  constructor(lapiUrl, machineId, password, bouncerKey) {
+    if (!lapiUrl || !String(lapiUrl).trim()) throw new SourceException('LAPI URL is required.');
+    this.baseUrl = String(lapiUrl).trim().replace(/\/+$/, '');
+    this.machineId = String(machineId ?? '').trim();
+    this.password = String(password ?? '');
+    this.bouncerKey = String(bouncerKey ?? '').trim();
+    this.token = null;
+    this.loginPromise = null;
     this.id = 'crowdsec';
-    this.name = 'CrowdSec Web UI';
-    this.headers = {
-      authorization: `Basic ${Buffer.from(`${username ?? ''}:${password ?? ''}`).toString('base64')}`,
-    };
+    this.name = 'CrowdSec LAPI';
   }
 
-  async request(method, path, body) {
+  /// Machine login (single-flight: a cycle's parallel reads share one POST). The token lives ~1 h; a 401 on any
+  /// machine route clears it so the next call re-authenticates.
+  async ensureToken() {
+    if (this.token) return this.token;
+    if (!this.loginPromise) {
+      this.loginPromise = (async () => {
+        if (!this.machineId || !this.password) throw new SourceAuthException('Machine id and password are required.');
+        const r = await this.raw('POST', '/v1/watchers/login', { machine_id: this.machineId, password: this.password, scenarios: [] });
+        if (r.status === 401) throw new SourceAuthException('Machine login rejected (HTTP 401). Check the machine id and password.');
+        if (r.status >= 400) throw new SourceException(`Login failed: HTTP ${r.status} from ${r.url}: ${truncate(r.text, 300)}`);
+        let token = null;
+        try { token = JSON.parse(r.text)?.token; } catch { /* non-JSON body */ }
+        if (!token) throw new SourceAuthException('Login response did not contain a token.');
+        this.token = token;
+        return token;
+      })().finally(() => { this.loginPromise = null; });
+    }
+    return this.loginPromise;
+  }
+
+  async raw(method, path, body, headers = {}) {
     const url = `${this.baseUrl}${path}`;
     const resp = await fetch(url, {
       method,
-      headers: { ...this.headers, ...(body ? { 'content-type': 'application/json' } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
+      headers: { 'user-agent': USER_AGENT, ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...headers },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     const text = await resp.text();
     return { status: resp.status, url, text };
   }
 
+  /// Machine-token request: login on demand, and on a 401 re-login once and retry once — the token's 1 h TTL
+  /// (or a server-side restart) must never cost a whole cycle.
+  async machineRequest(method, path, body) {
+    const token = await this.ensureToken();
+    let r = await this.raw(method, path, body, { authorization: `Bearer ${token}` });
+    if (r.status === 401) {
+      this.token = null;
+      const fresh = await this.ensureToken();
+      r = await this.raw(method, path, body, { authorization: `Bearer ${fresh}` });
+    }
+    return r;
+  }
+
+  /// Bouncer-key request. A 401 here means a wrong or revoked key — no retry can fix it, so it surfaces as an
+  /// auth failure the UI can show.
+  async bouncerRequest(method, path, body) {
+    if (!this.bouncerKey) throw new SourceAuthException('Bouncer key is not configured.');
+    const r = await this.raw(method, path, body, { 'x-api-key': this.bouncerKey });
+    if (r.status === 401) throw new SourceAuthException('Bouncer key rejected (HTTP 401). Check the bouncer API key.');
+    return r;
+  }
+
   async testConnection() {
-    const r = await this.request('GET', '/api/auth/status');
-    if (r.status === 401) throw new SourceAuthException('Authentication failed (HTTP 401). Check the nginx username/password.');
-    if (r.status >= 400) throw new SourceException(`Connection failed: HTTP ${r.status} from ${this.baseUrl}/api/auth/status`);
+    await this.ensureToken();                                            // machine side: login must succeed
+    const hb = await this.machineRequest('GET', '/v1/heartbeat');
+    if (hb.status >= 400) throw new SourceException(`Connection failed: HTTP ${hb.status} from ${hb.url}`);
+    const dec = await this.bouncerRequest('GET', '/v1/decisions?limit=1'); // bouncer side: the stream's credential
+    if (dec.status >= 400) throw new SourceException(`Bouncer check failed: HTTP ${dec.status} from ${dec.url}`);
   }
 
-  /// Incremental history pull. `/api/alerts` accepts `since_ts` (Go-style spelling, the same one CrowdSec's own API
-  // uses) — a poll after the first one transfers only what changed instead of re-downloading every alert: alerts older
-  // than the lookback window can never gain events, so their ids are final once seen. A malformed/missing stamp falls
-  // back to a full pull, and a failed page leaves the caller's watermark untouched — history is never advanced past data
-  // we did not receive. `progress(line)` is an optional seam: it reports every page fetched, so a browser watching SSE
-  // sees the download advance instead of waiting minutes through one silent snapshot.
+  /// History pull. Alerts come whole-window in one answer (`limit=0`); decisions ride the bouncer stream, whose
+  /// cursor lives server-side: no held watermark (first run, corrupt state, or the 24 h resync cadence) means
+  /// `startup=true` full resync, a held one means the plain delta. A failed pull leaves the caller's watermarks
+  /// untouched — history is never advanced past data we did not receive. `progress(line)` is the seam that lets
+  /// a browser watching SSE see the import advance instead of waiting through one silent snapshot.
   async fetchEvents(since, progress) {
-    // The stamp is the newest `created_at` already held, pushed back one day: the API compares with `>=`, so a stamp set
-    // exactly at that row would skip any alert created in the same second on the next poll. The overlap costs a handful
-    // of duplicate rows that `store.upsertEvents` dedups, and keeps the watermark honest.
+    // ── alerts: machine token. The stamp is the newest `created_at` already held, pushed back one day: the API
+    // compares with `>=`, so a stamp set exactly at that row would skip same-second alerts on the next poll. The
+    // overlap costs duplicate rows that `store.upsertEvents` dedups. The window travels as a Go duration —
+    // LAPI answers 500 to anything else.
     const parsed = Number.isFinite(Date.parse(since?.alerts ?? '')) ? Date.parse(since.alerts) : null;
-    const alertStart = Number.isFinite(parsed) ? new Date(Math.max(0, parsed - 86_400_000)).toISOString() : null;
+    const sinceParam = parsed === null ? FIRST_RUN_SINCE : goDurationFromMs(Math.max(1000, Date.now() - (parsed - OVERLAP_MS)));
+    const ar = await this.machineRequest('GET', `/v1/alerts?since=${encodeURIComponent(sinceParam)}&limit=0&simulated=false&include_capi=false`);
+    if (ar.status >= 400) throw new SourceException(`HTTP ${ar.status} from ${ar.url}: ${truncate(ar.text, 300)}`);
+    let alertRows;
+    try { alertRows = JSON.parse(ar.text); } catch { alertRows = null; }
+    if (alertRows !== null && !Array.isArray(alertRows)) throw new SourceException(`Unexpected /v1/alerts answer from ${ar.url}.`);
+    const alertItems = (alertRows ?? []).filter((a) => a && a.simulated !== true).map(mapAlert).filter(Boolean);
 
-    const alerts = await this.fetchPaged('/api/alerts', mapAlert, alertStart, progress);
-    // Decisions are incremental now: the listing ignores every range filter, but it pages newest-first with strictly
-    // monotonic IDs, so the max ID already held is a safe stop condition — walk pages until one lands entirely at or
-    // below it. A null/invalid watermark (first run, corrupt state) does one full pull, then advances. See fetchDecisions.
-    const { rows: decisions, maxId: decisionsMax } = await this.fetchDecisions(since?.decisions, progress);
+    // ── decisions: bouncer key, server-side cursor. `full` (null/invalid watermark) resyncs everything; a held
+    // watermark pulls only the delta since the last successful one.
+    const full = !Number.isFinite(since?.decisions);
+    const dr = await this.bouncerRequest('GET', full ? '/v1/decisions/stream?startup=true' : '/v1/decisions/stream');
+    if (dr.status >= 400) throw new SourceException(`HTTP ${dr.status} from ${dr.url}: ${truncate(dr.text, 300)}`);
+    let decDoc = null;
+    try { decDoc = JSON.parse(dr.text); } catch { /* treated as empty below */ }
+    const nw = Array.isArray(decDoc?.new) ? decDoc.new : [];
+    const del = Array.isArray(decDoc?.deleted) ? decDoc.deleted : [];
+    const decItems = [...nw.map((d) => mapDecision(d, false)), ...del.map((d) => mapDecision(d, true))].filter(Boolean);
 
-    const newestOf = (rows) => {
-      let max = null;
-      for (const r of rows) if ((r.ts ?? '') > (max ?? '')) max = r.ts;   // ISO-8601 UTC compares as text
-      return max;
-    };
-    return { items: [...alerts, ...decisions], watermarks: { alerts: newestOf(alerts), decisions: decisionsMax } };
-  }
-
-  async fetchPaged(path, map, sinceTs, progress) {
-    const results = [];
-    for (let page = 1; page <= MAX_PAGES; page++) {
-      const sep = path.includes('?') ? '&' : '?';
-      // `page_size=200` is the API's own cap; `since_ts` is what makes a repeat poll cheap.
-      const q = [`page=${page}`, `page_size=${PAGE_SIZE}`, ...(sinceTs ? [`since_ts=${encodeURIComponent(sinceTs)}`] : [])];
-      const r = await this.request('GET', `${path}${sep}${q.join('&')}`);
-      if (r.status === 401) throw new SourceAuthException('Authentication failed (HTTP 401). Check the nginx username/password.');
-      if (r.status >= 400) throw new SourceException(`HTTP ${r.status} from ${r.url}: ${truncate(r.text, 300)}`);
-
-      let doc;
-      try { doc = JSON.parse(r.text); } catch { break; }
-      const totalPages = doc?.pagination?.total_pages > 0 ? doc.pagination.total_pages : page;
-      if (!Array.isArray(doc?.data)) break;
-      for (const item of doc.data) {
-        const evt = map(item);
-        if (evt) results.push(evt);
-      }
-      // One line per page: the first cycle of a fresh deployment is ~130 requests, and a silent browser cannot tell
-      // that from a hang. `total_pages` comes straight from the API's own pagination block.
-      if (progress) progress(`Fetching ${path.split('?')[0]}: page ${page}/${totalPages}, ${results.length} row(s) so far.`);
-      if (page >= totalPages) break;
+    if (progress) {
+      progress(`Alerts: ${alertItems.length} row(s) since ${sinceParam}.`);
+      progress(`Decisions: ${full ? 'full resync' : 'delta'} — ${nw.length} active, ${del.length} expired.`);
     }
-    return results;
-  }
 
-  /// Incremental decision pull with an ID-watermark early stop. `/api/decisions` ignores `since_ts`, `id_min`,
-  /// `created_min` and `date_min`, but it pages newest-first with strictly monotonic IDs, so the largest ID already
-  /// held bounds the work: keep walking pages, collecting rows with `id > watermark`, and stop the moment a page's
-  /// smallest ID is at or below the watermark — everything after it is older and already stored. A null/invalid
-  /// watermark (first launch, corrupt state) pages the whole listing once. Returns `{ rows, maxId }`: the new rows and
-  /// the max ID seen, which becomes the next watermark (`null` only when the listing holds nothing).
-  async fetchDecisions(watermark, progress) {
-    const hasWatermark = Number.isFinite(watermark);
-    const rows = [];
-    let maxId = hasWatermark ? watermark : null;
-    for (let page = 1; page <= MAX_PAGES; page++) {
-      const r = await this.request('GET', `/api/decisions?include_expired=true&page=${page}&page_size=${PAGE_SIZE}`);
-      if (r.status === 401) throw new SourceAuthException('Authentication failed (HTTP 401). Check the nginx username/password.');
-      if (r.status >= 400) throw new SourceException(`HTTP ${r.status} from ${r.url}: ${truncate(r.text, 300)}`);
-
-      let doc;
-      try { doc = JSON.parse(r.text); } catch { break; }
-      const totalPages = doc?.pagination?.total_pages > 0 ? doc.pagination.total_pages : page;
-      if (!Array.isArray(doc?.data)) break;
-
-      let pageMinId = Infinity;
-      for (const item of doc.data) {
-        const evt = mapDecision(item);
-        if (!evt) continue;
-        if (evt.id < pageMinId) pageMinId = evt.id;
-        if (maxId === null || evt.id > maxId) maxId = evt.id;
-        if (!hasWatermark || evt.id > watermark) rows.push(evt);
-      }
-      if (progress) progress(`Fetching /api/decisions: page ${page}/${totalPages}, ${rows.length} row(s) so far.`);
-      if (page >= totalPages) break;
-      if (hasWatermark && pageMinId <= watermark) break;   // this page dipped to/below the watermark; older pages are all held
+    // Watermarks: the newest alert stamp held; the max decision id seen. An empty resync still yields 0 — finite,
+    // so the next poll is a delta instead of another 50 MB resync — while an empty delta yields undefined, so a
+    // held watermark is never lost.
+    let newest = null;
+    for (const a of alertRows ?? []) {
+      const ts = String(a?.created_at ?? '');
+      if (ts && (newest === null || ts > newest)) newest = ts;
     }
-    return { rows, maxId };
+    const ids = [...nw, ...del].map((d) => Number(d?.id)).filter((n) => Number.isFinite(n));
+    const maxId = ids.length > 0 ? Math.max(...ids) : (full ? 0 : undefined);
+    return { items: [...alertItems, ...decItems], watermarks: { alerts: newest ?? undefined, decisions: maxId } };
   }
 
+  /// One ban = one manual alert carrying one decision, exactly the `cscli decisions add` shape: a CIDR value
+  /// travels with the range scope. Returns `{success, message, ids}` — ids are informational only (the pipeline
+  /// tracks bans by IP); a failed POST reports the server's own words.
   async ban(ip, duration, reason, scenario) {
-    const r = await this.request('POST', '/api/decisions', { ip, duration, type: 'ban', reason, scenario });
+    const value = String(ip ?? '').trim();
+    if (!value) return { success: false, message: 'IP is required.', ids: null };
+    const dur = String(duration ?? '').trim();
+    if (!dur) return { success: false, message: 'Duration is required.', ids: null };
+    const scope = value.includes('/') ? 'range' : 'ip';
+    const now = new Date().toISOString();
+    const payload = [{
+      scenario: scenario ?? '',
+      campaign_name: scenario ?? '',
+      message: reason ?? '',
+      events_count: 1,
+      start_at: now,
+      stop_at: now,
+      capacity: 0,
+      leakspeed: '0',
+      simulated: false,
+      events: [],
+      scenario_hash: '',
+      scenario_version: '',
+      source: { scope, value, ...(scope === 'range' ? { range: value } : {}) },
+      decisions: [{ type: 'ban', duration: dur, value, origin: 'cscli', scenario: scenario ?? undefined, scope }],
+    }];
+    const r = await this.machineRequest('POST', '/v1/alerts', payload);
     if (r.status >= 400) return { success: false, message: `HTTP ${r.status}: ${truncate(r.text, 300)}`, ids: null };
-
-    let ids = null;
-    try {
-      const doc = JSON.parse(r.text);
-      if (Array.isArray(doc.result)) ids = doc.result.map((x) => String(x)).join(',');
-    } catch { /* non-JSON success body; ignore */ }
-    return { success: true, message: 'Decision added', ids };
+    return { success: true, message: 'Decision added.', ids: extractIds(r.text) };
   }
 
+  /// One unban = DELETE /v1/decisions/{id} with the machine token. A gone id answers 500 "doesn't exist" — the
+  /// end state (no active decision) is reached either way, so it counts as success with nothing removed.
   async unban(decisionId) {
-    const r = await this.request('DELETE', `/api/decisions/${decisionId}`);
-    if (r.status >= 400) return { success: false, message: `HTTP ${r.status}: ${truncate(r.text, 300)}`, deleted: 0 };
-
+    const n = Number(decisionId);
+    if (!Number.isFinite(n)) return { success: false, message: 'Decision id is required.', deleted: 0 };
+    const r = await this.machineRequest('DELETE', `/v1/decisions/${n}`);
+    if (r.status >= 400) {
+      if (/doesn't exist/i.test(r.text)) return { success: true, message: 'Decision already gone.', deleted: 0 };
+      return { success: false, message: `HTTP ${r.status}: ${truncate(r.text, 300)}`, deleted: 0 };
+    }
     let deleted = 0;
     try {
       const doc = JSON.parse(r.text);
-      const n = doc.nbDeleted;
-      if (typeof n === 'number') deleted = n;
-      else if (typeof n === 'string' && /^\d+$/.test(n)) deleted = Number(n);
-    } catch { /* ignore */ }
-    return { success: true, message: 'Decision removed', deleted };
+      const nDel = doc?.nbDeleted ?? doc?.nb_deleted;   // the Go model spells it nbDeleted; both spellings accepted
+      if (typeof nDel === 'number') deleted = nDel;
+      else if (typeof nDel === 'string' && /^\d+$/.test(nDel.trim())) deleted = Number(nDel);
+    } catch { /* bodyless 200: still a success, count unknown */ }
+    return { success: true, message: 'Decision removed.', deleted };
   }
 
-  /// Server-side ground truth for one IP: the active ban decisions the server currently holds for it. The polled
-  /// decision listing is capped (`MAX_PAGES`), so an old active decision can live on the server forever without ever
-  /// entering the store — and the Web UI silently dedups a repeat POST for an IP it already has banned, so a "success"
-  /// answer does not prove a new ban was created. This asks directly; `?ip=` is one of the few filters this Web UI
-  /// build honours. Returns the active ban rows — an empty array means the filter worked and the IP holds no active
-  /// ban — or null when the answer is unreliable (an older build ignoring the filter, an HTTP failure, an unparsable
-  /// body) so callers keep their previous behaviour instead of acting on a wrong "no". Which scenarios count as the
-  /// caller's own is the caller's call: the source stays policy-free.
+  /// The pre-ban check: active decisions this server holds for one IP, via the bouncer listing's `value` filter
+  /// (2 ms, active-only rows — the bouncer contract). Anything that stops answering cleanly is null = "unknown",
+  /// and the pipeline keeps its old flow rather than acting on a wrong "no".
   async findActiveBans(ip) {
+    const value = String(ip ?? '').trim();
+    if (!value) return null;
     try {
-      const r = await this.request('GET', `/api/decisions?include_expired=true&ip=${encodeURIComponent(ip)}&page=1&page_size=${PAGE_SIZE}`);
+      const r = await this.bouncerRequest('GET', `/v1/decisions?value=${encodeURIComponent(value)}`);
       if (r.status >= 400) return null;
-      const doc = JSON.parse(r.text);
-      const rows = Array.isArray(doc?.data) ? doc.data : [];
-      if (rows.length === 0) return [];                       // the filter worked and this IP has no decision at all
-      const want = String(ip).trim();
-      if (rows.some((d) => String(d?.value ?? '').trim() !== want)) return null;   // the filter was ignored: unknown
-      return rows.filter((d) => {
-        const detail = d?.detail ?? {};
-        return !d.expired && (detail.type ?? '') === 'ban' && (detail.action ?? '') !== 'unban';
-      });
+      let doc = null;
+      try { doc = JSON.parse(r.text); } catch { return null; }
+      const rows = Array.isArray(doc) ? doc : [];
+      if (rows.length > MAX_BAN_ROWS) return null;
+      return rows
+        .map((d) => ({
+          id: Number(d?.id), value: String(d?.value ?? '').trim(), scenario: d?.scenario ?? '', scope: d?.scope ?? 'Ip',
+          expired: (parseDurationHours(d?.duration) ?? 1) <= 0,
+          detail: { type: d?.type ?? 'ban', origin: d?.origin ?? '', duration: d?.duration ?? '', country: '' },
+        }))
+        .filter((d) => !d.expired && (d.detail.type ?? '') === 'ban');
     } catch { return null; }
   }
 }
 
 function mapAlert(a) {
+  // Real alerts carry source.ip (+ source.cn); manual decision alerts carry source.value instead.
   const ip = a?.source?.ip ?? a?.source?.value;
-  if (!ip || !String(ip).trim()) return null;   // no IP source → nothing to profile
+  if (!ip || !String(ip).trim()) return null;
   return {
     source: 'crowdsec', kind: 'alert', id: Number(a.id), ts: a.created_at ?? new Date().toISOString(),
     ip: String(ip).trim(), country: normalizeCountry(a.source?.cn), scenario: a.scenario ?? '',
@@ -197,15 +250,32 @@ function mapAlert(a) {
   };
 }
 
-function mapDecision(d) {
+/// LAPI decision rows carry no creation timestamp — the ingest time stands in (the store's timeline stays sane).
+/// `duration` is the REMAINING time (Go Duration.String(), negative once past expiry): expiresAt = now + the
+/// remainder, and a row at or past its end is expired on its own — no waiting for a `deleted` event.
+/// `isDeleted` marks stream `deleted[]` rows: gone or expired since the last pull. They stay bans (type and action
+/// untouched — the recidivist count must still see them); the expiry is what marks them dead, never a rewritten
+/// action, and no consumer reads an expired row as a live ban.
+function mapDecision(d, isDeleted) {
   if (!d?.value || !String(d.value).trim()) return null;
-  const detail = d.detail ?? {};
+  const remainingH = parseDurationHours(d.duration);
+  const expired = isDeleted || (remainingH !== null && remainingH <= 0);
+  const expiresAt = remainingH === null ? null : new Date(Date.now() + remainingH * 3600000).toISOString();
   return {
-    source: 'crowdsec', kind: 'decision', id: Number(d.id), ts: d.created_at ?? new Date().toISOString(),
-    ip: String(d.value).trim(), country: normalizeCountry(detail.country), scenario: d.scenario ?? '',
-    decisionType: detail.type ?? '', decisionAction: detail.action ?? '',
-    duration: detail.duration ?? '',
-    expired: !!d.expired, expiresAt: detail.expiration ?? null, origin: detail.origin ?? '',
+    source: 'crowdsec', kind: 'decision', id: Number(d.id), ts: new Date().toISOString(),
+    ip: String(d.value).trim(), country: '', scenario: d.scenario ?? '',
+    decisionType: d.type ?? 'ban', decisionAction: d.type ?? 'ban',
+    duration: d.duration ?? '', expired, expiresAt, origin: d.origin ?? '',
     rawJson: JSON.stringify(d),
   };
+}
+
+/// The ban response's ids, best-effort: the pipeline tracks bans by IP, so a missing id is never a failure.
+function extractIds(text) {
+  try {
+    const doc = JSON.parse(text);
+    if (Array.isArray(doc)) return doc.map((a) => String(a?.id ?? a?.uuid ?? '')).filter(Boolean).join(',') || null;
+    const id = doc?.id ?? doc?.uuid;
+    return id === undefined || id === null ? null : String(id);
+  } catch { return null; }
 }

@@ -16,9 +16,10 @@ services:
       # with a banner naming the mode, not a crash loop.
       - /mnt/data/crowdsec-permaban:/data
     environment:
-      PERMABAN_BASE_URL: "https://crowdsecwebui.example.com"    # your Web UI, nginx Basic-auth front end
-      PERMABAN_USERNAME: ""
-      PERMABAN_PASSWORD: ""
+      PERMABAN_LAPI_URL: "http://crowdsec-lapi.example.com:8080"   # your CrowdSec LAPI (cscli lapi)
+      PERMABAN_LAPI_MACHINE: "permaban"       # machine user created with: cscli watchers add permaban
+      PERMABAN_LAPI_PASSWORD: ""              # its password — leave empty to type it once in the settings page
+      PERMABAN_LAPI_BOUNCER_KEY: ""           # a bouncer API key for the stream — leave empty to type it once
       PERMABAN_WEBHOOK_URL: ""          # ntfy topic or Discord webhook for auto-ban / candidate pushes; empty = activity log only
       PERMABAN_WEBHOOK_FORMAT: "text"  # text | json | discord — use `discord` with a Discord webhook, otherwise HTTP 400
       PERMABAN_POLL_SECONDS: "60"

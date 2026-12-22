@@ -47,7 +47,7 @@ const storeWarning = store.warning ?? settingsStore.warning ?? null;
 if (storeWarning) addActivity(storeWarning, 'warn');
 if (seeded.length > 0) addActivity(`Settings seeded from environment: ${seeded.join(', ')} — values saved in Settings win.`, 'info');
 
-let source = new CrowdSecSource(settings.baseUrl, settings.username, settings.password);
+let source = new CrowdSecSource(settings.lapiUrl, settings.lapiMachine, settings.lapiPassword, settings.lapiBouncerKey);
 
 const classify = (line) => {
   if (line.startsWith('AUTO-BANNED')) return 'ban';
@@ -115,9 +115,10 @@ const parseRaw = (s) => { try { return JSON.parse(s ?? '{}'); } catch { return {
 
 async function applySettings(newSettings) {
   const connectionChanged =
-    newSettings.baseUrl !== settings.baseUrl
-    || newSettings.username !== settings.username
-    || newSettings.password !== settings.password;
+    newSettings.lapiUrl !== settings.lapiUrl
+    || newSettings.lapiMachine !== settings.lapiMachine
+    || newSettings.lapiPassword !== settings.lapiPassword
+    || newSettings.lapiBouncerKey !== settings.lapiBouncerKey;
 
   settings = newSettings;
 
@@ -128,9 +129,9 @@ async function applySettings(newSettings) {
   }
 
   if (connectionChanged) {
-    source = new CrowdSecSource(settings.baseUrl, settings.username, settings.password);
+    source = new CrowdSecSource(settings.lapiUrl, settings.lapiMachine, settings.lapiPassword, settings.lapiBouncerKey);
     pipeline.setSource(source);
-    addActivity(`Reconnected to ${settings.baseUrl} as '${settings.username}'.`, 'info');
+    addActivity(`Reconnected to ${settings.lapiUrl} as machine '${settings.lapiMachine}'.`, 'info');
   } else {
     addActivity('Settings applied.', 'info');
   }
@@ -163,7 +164,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // Container healthcheck (`HEALTHCHECK` in the Dockerfile / compose health check): the process is alive and
-    // serving. `connected` reports what the last cycle saw on the Web UI side.
+    // serving. `connected` reports what the last cycle saw on the LAPI side.
     if (p === '/healthz') {
       return send(res, 200, {
         ok: true, mode: store.readOnly ? 'read-only' : 'read-write', dataDir: dir,
@@ -290,7 +291,7 @@ const server = http.createServer(async (req, res) => {
 
 function normalizeSettings(body) {
   const s = JSON.parse(JSON.stringify(settings));
-  for (const k of ['baseUrl', 'username', 'password', 'permanentDuration', 'banScenario', 'banReasonPrefix', 'notifyWebhookUrl'])
+  for (const k of ['lapiUrl', 'lapiMachine', 'lapiPassword', 'lapiBouncerKey', 'permanentDuration', 'banScenario', 'banReasonPrefix', 'notifyWebhookUrl'])
     if (typeof body[k] === 'string') s[k] = body[k];
   if (PROVIDER_IDS.includes(body.notifyFormat)) s.notifyFormat = body.notifyFormat;
   if (Number.isFinite(body.pollIntervalSeconds)) s.pollIntervalSeconds = Math.max(5, Math.floor(body.pollIntervalSeconds));
@@ -300,7 +301,7 @@ function normalizeSettings(body) {
   if (Array.isArray(body.safeCountries)) s.safeCountries = body.safeCountries.map((c) => String(c).trim()).filter(Boolean);
 
   // Imported lists: the UI sends `blocklists` as an array of rows (URL + schedule + grace window + cap). URL strings are not a
-  // security boundary here — baseUrl is edited in exactly the same way, and credentials never live in `settings.json`. Rows without
+  // security boundary here — the LAPI URL is edited in exactly the same way, and credentials never live in `settings.json`. Rows without
   // a URL drop; number floors go through the shared canonical helper (`normalizeBlocklists`), same as every settings field.
   if (Array.isArray(body.blocklists)) s.blocklists = normalizeBlocklists(body.blocklists);
 

@@ -174,10 +174,11 @@
           <div class="card setcard">
             <div class="phead"><h3>Connection</h3><p class="pdesc">Where the app talks to the CrowdSec agent, and how often it polls.</p></div>
             <div class="setbody grid2">
-              <label>Web UI URL<input id="fBaseUrl" /></label>
-              <label>Username<input id="fUser" /></label>
-              <label>Password<input id="fPass" type="password" autocomplete="off" /></label>
+              <label>CrowdSec LAPI URL<input id="fLapiUrl" /></label>
               <label>Poll interval (s)<input id="fPoll" type="number" min="5" /></label>
+              <label>Machine id<input id="fMachine" /></label>
+              <label>Bouncer key<input id="fBouncer" type="password" autocomplete="off" /></label>
+              <label>Machine password<input id="fPass" type="password" autocomplete="off" /></label>
             </div>
             <div class="setact"><button id="testBtn" class="ghost">Test connection</button></div>
           </div>

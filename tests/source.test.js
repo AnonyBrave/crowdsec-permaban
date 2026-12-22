@@ -1,217 +1,248 @@
-// The HTTP source client: paged reads, the incremental `since_ts` pull that keeps a big deployment's polls cheap, and
-// ban/unban round-trips against a mock Web UI answering like TheDuffman85/crowdsec-web-ui.
+// The LAPI client: machine login (POST /v1/watchers/login) with the one-slash User-Agent rule, the bouncer key on
+// the decisions routes, the server-cursored stream (startup=true full resync vs plain delta pull), the Go-duration
+// `since` on alerts, and the manual-alert ban / idempotent unban round-trips — against the shared mock LAPI
+// (tests/lapi-mock.js) that answers like the real one (verified live against CrowdSec 6.x and its source).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import { Buffer } from 'node:buffer';   // ESM has no guaranteed global Buffer (core/source.js does the same)
-import { CrowdSecSource } from '../core/source.js';
+import { CrowdSecSource, SourceAuthException, SourceException } from '../core/source.js';
+import { parseDurationHours } from '../core/format.js';
+import { mockLapi, isoHoursFromNow, alert, decision, MACHINE, PASSWORD, BOUNCER } from './lapi-mock.js';
 
-/// A mock Web UI that answers paging exactly like the real one (`page`/`page_size`, `pagination.total_pages`) and honours
-/// `since_ts` as a `created_at >= value` filter. Every request it received is recorded so tests can count pages.
-async function mockUi({ alerts = [], decisions = [], ignoreIp = false } = {}) {
-  const hits = [];
-  const srv = http.createServer((req, res) => {
-    hits.push(req.url);
-    // `Buffer` is imported explicitly: this file runs in ESM, where the global is not guaranteed.
-    if (req.headers.authorization !== 'Basic ' + Buffer.from('u:p').toString('base64')) {
-      res.writeHead(401, { 'content-type': 'application/json', connection: 'close' }); return res.end('{}');
-    }
-    const u = new URL(req.url, 'http://x');
-    const since = u.searchParams.get('since_ts');
-    const page = Number(u.searchParams.get('page') ?? 1);
-    const size = Number(u.searchParams.get('page_size') ?? 200);
-
-    const stream = u.pathname === '/api/alerts' ? alerts : decisions;
-    // The real Web UI honours `ip=` (one of the few filters this build does not ignore) — the `findActiveBans`
-    // tests rely on it; `ignoreIp` simulates an older build that silently ignores the parameter, so the honest
-    // answer for such a server is "unknown" (null), never a wrong "no".
-    const ipFilter = u.searchParams.get('ip');
-    let rows = since ? stream.filter((r) => String(r.created_at) >= since) : stream;
-    if (ipFilter && !ignoreIp) rows = rows.filter((r) => String(r.value ?? r.source?.ip ?? '') === ipFilter);
-    const slice = rows.slice((page - 1) * size, page * size);
-    const doc = { pagination: { page, page_size: size, total_items: rows.length, total_pages: Math.max(1, Math.ceil(rows.length / size)) }, data: slice };
-    res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
-    res.end(JSON.stringify(doc));
-  });
-  const port = await new Promise((r) => srv.listen(0, () => r(srv.address().port)));
-  return { close: () => { srv.close(); srv.closeAllConnections?.(); }, hits, source: new CrowdSecSource(`http://127.0.0.1:${port}`, 'u', 'p') };
-}
-
-const alert = (id, ts) => ({ id, created_at: ts, scenario: 'ssh-bf', events_count: 5, source: { ip: `10.0.0.${id % 200}`, cn: 'US' } });
-const decision = (id, ts) => ({ id, value: `10.0.0.${id % 200}`, created_at: ts, expired: false, detail: { type: 'ban', action: 'ban', origin: 'crowdsec' } });
-
-test('SourceFetchEvents_PagesEveryListing_AndReportsWatermarks', async () => {
-  const alerts = Array.from({ length: 450 }, (_, i) => alert(i + 1, `2026-11-0${1 + (i % 5)}T0${i % 9}:00:00.000Z`));
-  const decisions = Array.from({ length: 30 }, (_, i) => decision(100 + i, `2026-11-0${1 + (i % 5)}T1${i % 9}:00:00.000Z`));
-  const m = await mockUi({ alerts, decisions });
-
-  // The progress seam is what lets a browser watch a ~130-page first import advance: one line per fetched page, naming
-  // the stream, the page number out of the API's own `total_pages`, and the running row count.
-  const lines = [];
-  const pulled = await m.source.fetchEvents(undefined, (l) => lines.push(l));
-  assert.equal(pulled.items.length, alerts.length + decisions.length);   // every row mapped, both streams merged
-  assert.deepEqual(Object.keys(pulled.watermarks).sort(), ['alerts', 'decisions']);
-  // The alerts watermark is the newest `created_at`; the decisions watermark is now the max decision ID (the
-  // incremental stop bound), not a timestamp. (Alerts run 00–08 h; decision ids 100..129 in this fixture.)
-  assert.equal(pulled.watermarks.alerts, '2026-11-05T08:00:00.000Z');
-  assert.equal(pulled.watermarks.decisions, 129);
-
-  // Paging: 450 alerts at the API's own 200-row cap is three pages, 30 decisions is one.
-  assert.equal(m.hits.filter((h) => h.startsWith('/api/alerts')).length, 3);
-  assert.equal(m.hits.filter((h) => h.startsWith('/api/decisions')).length, 1);
-
-  // Progress lines mirror those requests: 3 alert pages + 1 decision page, each naming its stream and total.
-  assert.equal(lines.length, 4);
-  assert.match(lines[0], /^Fetching \/api\/alerts: page 1\/3, 200 row\(s\) so far\.$/);
-  assert.match(lines[2], /^Fetching \/api\/alerts: page 3\/3, 450 row\(s\) so far\.$/);
-  assert.match(lines[3], /^Fetching \/api\/decisions: page 1\/1, 30 row\(s\) so far\.$/);
-
-  m.close();
+test('SourceConstructor_RequiresAUrl', () => {
+  assert.throws(() => new CrowdSecSource('', 'm', 'p', 'k'), SourceException);
+  assert.throws(() => new CrowdSecSource(undefined, 'm', 'p', 'k'), SourceException);
 });
 
-test('SourceFindActiveBans_AskedByIp_ActiveExpiredUnbanAndIgnoredFilter', async () => {
-  // The pipeline asks the server directly before re-posting a ban, because the polled decision listing is capped
-  // and an old active decision can live on the server forever without entering the store. The source returns the
-  // active ban ROWS and stays policy-free — the pipeline decides which scenarios are its own. The answers that
-  // matter: active ban → [row]; expired/unban/no rows → []; an older build that ignores `ip=` → null ("unknown").
-  const ban = (id, over = {}) => ({ id, value: '10.0.0.5', created_at: '2026-12-01T10:00:00.000Z', expired: false, scenario: 'ssh-bf', detail: { type: 'ban', action: 'ban', origin: 'crowdsec' }, ...over });
-  // `finally` closes the mock even when the assertion fails — an unclosed server would hang the suite instead.
+test('SourceTestConnection_LogsIn_AndChecksBothSides', async () => {
+  const m = await mockLapi();
+  try {
+    await m.source.testConnection();
+    const login = m.hits.find((h) => h.url === '/v1/watchers/login');
+    assert.ok(login, 'the client logged in');
+    assert.deepEqual(login.body, { machine_id: MACHINE, password: PASSWORD, scenarios: [] });
+    assert.match(login.headers['user-agent'], /^[^/]+\/[^/]+$/, 'the User-Agent carries exactly one slash');
+    assert.ok(m.hits.some((h) => h.url === '/v1/heartbeat' && h.headers.authorization.startsWith('Bearer ')), 'heartbeat with the machine token');
+    const bouncerHit = m.hits.find((h) => h.url.startsWith('/v1/decisions?limit=1'));
+    assert.ok(bouncerHit, 'the bouncer side was checked');
+    assert.equal(bouncerHit.headers['x-api-key'], BOUNCER);
+  } finally { m.close(); }
+
+  // Wrong machine password → the login rejects with SourceAuthException.
+  const bad = await mockLapi();
+  try {
+    const src = new CrowdSecSource(`http://127.0.0.1:${bad.port}`, MACHINE, 'wrong', BOUNCER);
+    await assert.rejects(() => src.testConnection(), SourceAuthException);
+  } finally { bad.close(); }
+
+  // Wrong bouncer key → the decisions check rejects with SourceAuthException (the login itself is fine).
+  const wrongKey = await mockLapi({ bouncerKey: 'the-real-key' });
+  try {
+    const src = new CrowdSecSource(`http://127.0.0.1:${wrongKey.port}`, MACHINE, PASSWORD, 'stale-key');
+    await assert.rejects(() => src.testConnection(), SourceAuthException);
+  } finally { wrongKey.close(); }
+
+  // No bouncer key configured at all → same honest failure, before any request goes out.
+  const none = await mockLapi();
+  try {
+    const src = new CrowdSecSource(`http://127.0.0.1:${none.port}`, MACHINE, PASSWORD, '');
+    await assert.rejects(() => src.testConnection(), SourceAuthException);
+  } finally { none.close(); }
+});
+
+test('SourceFetchEvents_FirstRunFullResync_MapsBothStreamsAndWatermarks', async () => {
+  const alerts = [
+    alert(11, '2026-12-20T10:00:00.000Z'),
+    alert(12, '2026-12-20T11:00:00.000Z', { scenario: 'manual/web-ui', source: { scope: 'ip', value: '10.0.0.2' } }),
+  ];
+  const active = [decision(500, '10.0.0.1', '875543h59m0s'), decision(501, '10.0.0.3', '4h0m0s', { origin: 'crowdsec' })];
+  const expired = [decision(499, '10.0.0.4', '-152h55m30s')];
+  const m = await mockLapi({ alerts, active, expired });
+  try {
+    const lines = [];
+    const pulled = await m.source.fetchEvents(undefined, (l) => lines.push(l));
+
+    // First run: no watermark at all → the alerts window is the 7-day parity default and the stream resyncs fully.
+    const alertsHit = m.hits.find((h) => h.url.startsWith('/v1/alerts?'));
+    assert.equal(alertsHit.query.get('since'), '168h');
+    assert.equal(alertsHit.query.get('limit'), '0');
+    assert.equal(alertsHit.query.get('simulated'), 'false');
+    assert.equal(alertsHit.query.get('include_capi'), 'false');
+    const streamHit = m.hits.find((h) => h.url.startsWith('/v1/decisions/stream'));
+    assert.equal(streamHit.query.get('startup'), 'true');
+
+    // 2 alerts + 2 active + 1 expired row, every one mapped.
+    assert.equal(pulled.items.length, 5);
+    const byId = new Map(pulled.items.map((e) => [`${e.kind}:${e.id}`, e]));
+    assert.equal(byId.get('alert:11').ip, '10.0.0.11');
+    assert.equal(byId.get('alert:11').country, 'US');
+    assert.equal(byId.get('alert:12').ip, '10.0.0.2', 'a manual alert carries its IP in source.value');
+    const long = byId.get('decision:500');
+    assert.equal(long.expired, false);
+    assert.equal(long.duration, '875543h59m0s', 'the remaining-time string passes through for display');
+    assert.equal(long.decisionType, 'ban');
+    assert.equal(long.decisionAction, 'ban');
+    // `duration` is the REMAINING time: expiresAt = now + remaining, to the minute.
+    const expectedExpiry = Date.now() + parseDurationHours('875543h59m0s') * 3600000;
+    assert.ok(Math.abs(Date.parse(long.expiresAt) - expectedExpiry) < 60000, `expiresAt ${long.expiresAt} vs ~${new Date(expectedExpiry).toISOString()}`);
+    const gone = byId.get('decision:499');
+    assert.equal(gone.expired, true, 'a negative remaining time is expired');
+    // A deleted row WAS a ban: it keeps its type/action so the recidivist count still sees it — the expiry is what
+    // marks it dead, never a rewritten action.
+    assert.equal(gone.decisionAction, 'ban');
+    assert.ok(Date.parse(gone.expiresAt) < Date.now(), 'an expired row carries a past expiry');
+
+    // Watermarks: the newest alert stamp; the max decision id (the pipeline turns a held id into "delta next time").
+    assert.equal(pulled.watermarks.alerts, '2026-12-20T11:00:00.000Z');
+    assert.equal(pulled.watermarks.decisions, 501);
+    assert.equal(lines.length, 2, 'one progress line per stream');
+    assert.match(lines[0], /^Alerts: 2 row\(s\) since 168h\.$/);
+    assert.match(lines[1], /^Decisions: full resync — 2 active, 1 expired\.$/);
+  } finally { m.close(); }
+});
+
+test('SourceFetchEvents_DeltaPull_UsesServerCursor_AndHandlesGarbage', async () => {
+  const m = await mockLapi({ active: [decision(500, '10.0.0.1', '875543h59m0s')], expired: [] });
+  try {
+    const first = await m.source.fetchEvents(undefined);
+    assert.equal(first.watermarks.decisions, 500);
+
+    // The server grew one decision and one expired between the pulls: a plain pull (held watermark) is the delta.
+    m.state.active = m.state.active.filter((d) => Number(d.id) !== 500);
+    m.state.active.push(decision(502, '10.0.0.5', '24h0m0s'));
+    m.state.pendingDeleted.push(decision(500, '10.0.0.1', '-1h'));
+    const second = await m.source.fetchEvents({ alerts: first.watermarks.alerts, decisions: first.watermarks.decisions });
+    const streamHit = m.hits.filter((h) => h.url.startsWith('/v1/decisions/stream')).at(-1);
+    assert.equal(streamHit.query.get('startup'), null, 'a held watermark means the plain delta pull');
+    const fresh = second.items.find((e) => e.kind === 'decision' && e.id === 502);
+    assert.ok(fresh && !fresh.expired, 'the new decision arrives active');
+    const expiredRow = second.items.find((e) => e.kind === 'decision' && e.id === 500);
+    assert.ok(expiredRow && expiredRow.expired && expiredRow.decisionAction === 'ban');
+    assert.equal(second.watermarks.decisions, 502);
+
+    // A corrupt watermark (first run after a bad state write) falls back to the full resync, never a wrong delta.
+    m.hits.length = 0;
+    await m.source.fetchEvents({ decisions: 'not-a-number' });
+    assert.equal(m.hits.find((h) => h.url.startsWith('/v1/decisions/stream')).query.get('startup'), 'true');
+
+    // An empty full resync still yields a finite watermark (0), so the next poll is a delta instead of another resync.
+    const empty = await mockLapi();
+    try {
+      const p = await empty.source.fetchEvents(undefined);
+      assert.equal(p.watermarks.decisions, 0);
+      assert.equal(p.items.length, 0);
+      assert.equal(p.watermarks.alerts, undefined, 'no alerts → the held watermark stays untouched');
+    } finally { empty.close(); }
+  } finally { m.close(); }
+});
+
+test('SourceFetchEvents_AlertsSinceIsAGoDurationPushedBackOneDay', async () => {
+  const wm = isoHoursFromNow(-72);                                   // watermark 3 days old
+  const inside = alert(21, isoHoursFromNow(-84));                    // wm − 12 h → inside the pushed-back window
+  const outside = alert(22, isoHoursFromNow(-240));                  // 10 days old → outside every window here
+  const m = await mockLapi({ alerts: [inside, outside] });
+  try {
+    const pulled = await m.source.fetchEvents({ alerts: wm, decisions: 5 });
+    const hit = m.hits.find((h) => h.url.startsWith('/v1/alerts?'));
+    const since = hit.query.get('since');
+    assert.match(since, /^\d+h\d+m\d+s$/, 'Go duration spelling, never an ISO stamp');
+    // D = now − (wm − 24 h overlap) = 72 h + 24 h = 96 h (± the seconds the test took to run).
+    const hours = parseDurationHours(since);
+    assert.ok(hours > 95.9 && hours < 96.1, `since ≈ 96h, got ${since}`);
+    assert.deepEqual(pulled.items.filter((e) => e.kind === 'alert').map((e) => e.id), [21]);
+    assert.equal(pulled.watermarks.alerts, inside.created_at);
+
+    // Garbage stamp → the 7-day parity default, not a crash and not an ISO query.
+    m.hits.length = 0;
+    const garbage = await m.source.fetchEvents({ alerts: 'not-a-date', decisions: 5 });
+    assert.equal(m.hits.find((h) => h.url.startsWith('/v1/alerts?')).query.get('since'), '168h');
+    assert.equal(garbage.watermarks.alerts, inside.created_at, 'the 10-day-old alert stays outside the 7-day window');
+  } finally { m.close(); }
+});
+
+test('SourceFindActiveBans_ValueFilter_OrAnHonestUnknown', async () => {
+  const rows = [
+    decision(600, '10.0.0.9', '720h0m0s', { scenario: 'blocklist/permaban' }),
+    decision(601, '10.0.0.9', '-1h0m0s'),                            // already expired → not a ban
+    decision(602, '10.0.0.8', '24h0m0s'),                            // another IP entirely
+  ];
   const answer = async (opts, ip) => {
-    const m = await mockUi(opts);
+    const m = await mockLapi(opts);
     try { return await m.source.findActiveBans(ip); } finally { m.close(); }
   };
 
-  const active = await answer({ decisions: [ban(1)] }, '10.0.0.5');
-  assert.ok(Array.isArray(active) && active.length === 1);          // the row itself, scenario carried through
-  assert.equal(active[0].scenario, 'ssh-bf');
-  assert.deepEqual(await answer({ decisions: [ban(1, { expired: true })] }, '10.0.0.5'), []);          // expired ban
-  assert.deepEqual(await answer({ decisions: [ban(1, { detail: { type: 'ban', action: 'unban', origin: 'crowdsec' } })] }, '10.0.0.5'), []);   // unban is not a ban
-  assert.deepEqual(await answer({ decisions: [] }, '10.0.0.5'), []);                                    // no decision at all
-  assert.equal(await answer({ ignoreIp: true, decisions: [ban(1), { id: 2, value: '10.9.9.9', created_at: '2026-12-01T11:00:00.000Z', expired: false, detail: { type: 'ban', action: 'ban', origin: 'crowdsec' } }] }, '10.0.0.5'), null);   // filter ignored → unknown
+  const active = await answer({ active: rows }, '10.0.0.9');
+  assert.ok(Array.isArray(active) && active.length === 1);           // the filter worked, one live ban
+  assert.equal(active[0].scenario, 'blocklist/permaban');
+  assert.equal(active[0].expired, false);
+  assert.deepEqual(await answer({ active: [] }, '10.0.0.9'), [], 'the filter worked and this IP holds nothing');
+  assert.equal(await answer({ listFails: true, active: rows }, '10.0.0.9'), null, 'an HTTP failure is "unknown", never a wrong "no"');
+  assert.equal(await answer({ manyRows: true }, '10.0.0.9'), null, 'an absurd row count is "unknown" too');
 });
 
-test('SourceFetchEvents_IncrementalPollSkipsAlertsItAlreadyHolds', async () => {
-  const alerts = Array.from({ length: 450 }, (_, i) => alert(i + 1, `2026-11-0${1 + (i % 5)}T0${i % 9}:00:00.000Z`));
-  const decisions = Array.from({ length: 30 }, (_, i) => decision(100 + i, `2026-11-0${1 + (i % 5)}T1${i % 9}:00:00.000Z`));
-  const m = await mockUi({ alerts, decisions });
+test('SourceBan_PostsOneManualAlertPerIp_CidrUsesRangeScope', async () => {
+  const m = await mockLapi();
+  try {
+    const ban = await m.source.ban('8.8.8.8', '876000h', 'permaban: recidivist (3 bans)', 'manual/web-ui');
+    assert.equal(ban.success, true);
+    const post = m.hits.find((h) => h.url === '/v1/alerts' && h.method === 'POST');
+    assert.ok(post, 'the ban went out as a manual alert');
+    assert.equal(Array.isArray(post.body), true, 'one alert per IP, in a batch');
+    assert.equal(post.body.length, 1);
+    const a = post.body[0];
+    assert.equal(a.scenario, 'manual/web-ui');
+    assert.equal(a.simulated, false);
+    assert.deepEqual(a.events, []);
+    assert.deepEqual(a.source, { scope: 'ip', value: '8.8.8.8' });
+    assert.deepEqual(a.decisions, [{ type: 'ban', duration: '876000h', value: '8.8.8.8', origin: 'cscli', scenario: 'manual/web-ui', scope: 'ip' }]);
 
-  const first = await m.source.fetchEvents();
-  assert.ok(first.watermarks.alerts > '2026-11-04');   // newest alert of the full pull
+    // A CIDR travels with the range scope, exactly like `cscli decisions add --range`.
+    const range = await m.source.ban('203.0.113.0/24', '2160h', 'permaban: list', 'blocklist/permaban');
+    assert.equal(range.success, true);
+    const post2 = m.hits.filter((h) => h.url === '/v1/alerts' && h.method === 'POST').at(-1);
+    assert.deepEqual(post2.body[0].source, { scope: 'range', value: '203.0.113.0/24', range: '203.0.113.0/24' });
+    assert.equal(post2.body[0].decisions[0].scope, 'range');
 
-  // Second poll with those watermarks: the stamp is pushed back a day (the API compares `>=`, so same-second rows must
-  // not be skipped), which costs only the handful of alerts inside that overlap — one page, deduped by the store — instead
-  // of ~2000 pages for hundreds of thousands of stored rows.
-  m.hits.length = 0;
-  const second = await m.source.fetchEvents(first.watermarks);
-  assert.equal(m.hits.filter((h) => h.startsWith('/api/alerts')).length, 1);
-  const alertHits = m.hits.filter((h) => h.startsWith('/api/alerts'));
-  assert.match(alertHits[0], /since_ts=/);
-  assert.ok(second.items.filter((e) => e.kind === 'alert').length <= 200, 'overlap must stay inside one page');
+    // Round-trip: the decisions the mock just created land in the next delta pull.
+    const pull = await m.source.fetchEvents({ decisions: 0 });
+    assert.ok(pull.items.some((e) => e.kind === 'decision' && e.ip === '8.8.8.8' && !e.expired));
 
-  // Decisions are incremental now: the held watermark (129) bounds the pull and nothing newer exists, so the second
-  // poll returns zero new decision rows. Expiry changes are reconciled locally, not by re-reading the listing.
-  assert.equal(second.items.filter((e) => e.kind === 'decision').length, 0);
-
-  // A new alert after the stamp does land next poll — the watermark advances, nothing is lost in between. Counting it
-  // means resetting the fixture's overlap: only rows newer than the previous newest alert are genuinely new.
-  alerts.push(alert(900, '2026-12-10T08:00:00.000Z'));
-  const third = await m.source.fetchEvents(second.watermarks);
-  assert.ok(third.items.some((e) => e.kind === 'alert' && e.id === 900));
-  assert.equal(third.watermarks.alerts, '2026-12-10T08:00:00.000Z');
-
-  m.close();
+    // Missing arguments never reach the server.
+    assert.equal((await m.source.ban('', '1h', 'r', 's')).success, false);
+    assert.equal((await m.source.ban('1.2.3.4', '', 'r', 's')).success, false);
+  } finally { m.close(); }
 });
 
-test('SourceFetchEvents_GarbageWatermarkFallsBackToAFullPull', async () => {
-  const alerts = [alert(1, '2026-11-05T09:00:00.000Z'), alert(2, '2026-11-06T09:00:00.000Z')];
-  const m = await mockUi({ alerts, decisions: [] });
+test('SourceUnban_DeletesServerSide_AndMissingIsIdempotent', async () => {
+  const m = await mockLapi();
+  try {
+    await m.source.ban('8.8.8.8', '876000h', 'permaban: recidivist', 'manual/web-ui');
+    const id = m.state.active[0].id;
+    assert.equal(m.hits.some((h) => h.method === 'DELETE'), false, 'the ban itself deletes nothing');
 
-  const pulled = await m.source.fetchEvents({ alerts: 'not-a-date', decisions: '' });
-  assert.equal(pulled.items.filter((e) => e.kind === 'alert').length, 2);   // unparsable stamp → full pull, no crash
-  assert.match(m.hits[0], /page=1/);
-  assert.ok(!m.hits.some((h) => h.includes('since_ts=')));
+    const un = await m.source.unban(id);
+    assert.equal(un.success, true);
+    assert.equal(un.deleted, 1);
+    const delHit = m.hits.find((h) => h.url === `/v1/decisions/${id}` && h.method === 'DELETE');
+    assert.ok(delHit, 'DELETE /v1/decisions/{id} with the machine token');
+    assert.equal(delHit.headers.authorization.startsWith('Bearer '), true);
+    assert.equal(m.state.active.length, 0, 'the decision is gone server-side');
 
-  m.close();
+    // A gone id answers 500 "doesn't exist" on the real LAPI — the end state is reached either way: success.
+    const again = await m.source.unban(id);
+    assert.equal(again.success, true);
+    assert.equal(again.deleted, 0);
+    assert.equal((await m.source.unban('not-a-number')).success, false);
+  } finally { m.close(); }
 });
 
-test('SourceBanAndUnban_RoundTripAgainstTheMockWebUi', async () => {
-  // The real UI answers `{ result: [id] }` on a ban and `{ nbDeleted: "1" }` on a delete; the pipeline needs that id
-  // to unban by it later. A dedicated mock speaks only those two routes.
-  const srv = http.createServer((req, res) => {
-    if (req.url.startsWith('/api/decisions') && req.method === 'POST') {
-      res.writeHead(200, { 'content-type': 'application/json', connection: 'close' }); return res.end('{"result":[77]}');
-    }
-    if (req.url.startsWith('/api/decisions/') && req.method === 'DELETE') {
-      res.writeHead(200, { 'content-type': 'application/json', connection: 'close' }); return res.end('{"nbDeleted":"1"}');
-    }
-    res.writeHead(404, { connection: 'close' }); res.end('{}');
-  });
-  const port = await new Promise((r) => srv.listen(0, () => r(srv.address().port)));
-  const src = new CrowdSecSource(`http://127.0.0.1:${port}`, 'u', 'p');
-
-  const ban = await src.ban('8.8.8.8', '2160h', 'permaban: recidivist (3 bans)', 'manual/web-ui');
-  assert.equal(ban.success, true);
-  assert.equal(ban.ids, '77');
-
-  const un = await src.unban(77);
-  assert.equal(un.success, true);
-  assert.equal(un.deleted, 1);
-
-  srv.close(); srv.closeAllConnections?.();
-});
-
-test('SourceFetchEvents_MapsDecisionDuration', async () => {
-  const decisions = [{
-    id: 7, value: '9.9.9.9', created_at: '2026-12-01T00:00:00.000Z', expired: false,
-    detail: { type: 'ban', action: 'ban', origin: 'crowdsec', duration: '4h' },
-  }];
-  const m = await mockUi({ decisions });
-  const pulled = await m.source.fetchEvents();
-  const mapped = pulled.items.find((e) => e.kind === 'decision' && e.id === 7);
-  assert.ok(mapped, 'the decision maps through');
-  assert.equal(mapped.duration, '4h');
-  m.close();
-});
-
-test('SourceFetchDecisions_PartialIncrementalStopsAtWatermark', async () => {
-  // 500 decisions ids 1..500 served newest-first (page 1 = newest), the real Web UI's order. Watermark 50 holds ids
-  // 1..50, so ids 51..500 are new: three pages, stopping once a page dips to/below 50.
-  const decisions = Array.from({ length: 500 }, (_, i) => decision(500 - i, '2026-12-01T00:00:00.000Z'));
-  const m = await mockUi({ decisions });
-  const pulled = await m.source.fetchEvents({ decisions: 50 });
-  const fresh = pulled.items.filter((e) => e.kind === 'decision');
-  assert.equal(fresh.length, 450);
-  assert.ok(fresh.every((e) => e.id > 50 && e.id <= 500));
-  assert.equal(pulled.watermarks.decisions, 500);
-  assert.equal(m.hits.filter((h) => h.startsWith('/api/decisions')).length, 3);
-  m.close();
-});
-
-test('SourceFetchDecisions_NothingNewHoldsTheWatermark', async () => {
-  const decisions = Array.from({ length: 500 }, (_, i) => decision(500 - i, '2026-12-01T00:00:00.000Z'));
-  const m = await mockUi({ decisions });
-  const pulled = await m.source.fetchEvents({ decisions: 500 });
-  assert.equal(pulled.items.filter((e) => e.kind === 'decision').length, 0);
-  assert.equal(pulled.watermarks.decisions, 500, 'the held max ID is kept, not reset');
-  assert.equal(m.hits.filter((h) => h.startsWith('/api/decisions')).length, 1, 'a single page is enough to prove nothing is new');
-  m.close();
-});
-
-test('SourceFetchDecisions_FullPullWithoutWatermark', async () => {
-  const decisions = Array.from({ length: 500 }, (_, i) => decision(500 - i, '2026-12-01T00:00:00.000Z'));
-  const m = await mockUi({ decisions });
-  const pulled = await m.source.fetchEvents(undefined);
-  assert.equal(pulled.items.filter((e) => e.kind === 'decision').length, 500);
-  assert.equal(pulled.watermarks.decisions, 500);
-  assert.equal(m.hits.filter((h) => h.startsWith('/api/decisions')).length, 3);
-  m.close();
-});
-
-test('SourceFetchDecisions_GarbageWatermarkFallsBackToFullPull', async () => {
-  const decisions = Array.from({ length: 500 }, (_, i) => decision(500 - i, '2026-12-01T00:00:00.000Z'));
-  const m = await mockUi({ decisions });
-  const pulled = await m.source.fetchEvents({ decisions: 'not-a-number' });
-  assert.equal(pulled.items.filter((e) => e.kind === 'decision').length, 500);
-  assert.equal(pulled.watermarks.decisions, 500);
-  m.close();
+test('SourceMachineRequest_OnTokenExpiry_ReloginsOnceAndRetries', async () => {
+  const m = await mockLapi();
+  try {
+    await m.source.testConnection();                       // login #1, token cached
+    assert.equal(m.state.logins, 1);
+    m.state.validTokens.clear();                           // the token dies server-side (1 h TTL, clock skew, ...)
+    const hb = await m.source.machineRequest('GET', '/v1/heartbeat');
+    assert.equal(hb.status, 200, 'the 401 triggered one re-login and one retry');
+    assert.equal(m.state.logins, 2);
+  } finally { m.close(); }
 });

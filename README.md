@@ -1,19 +1,19 @@
 # PermaBan (Node.js)
 
-Score-based CrowdSec Web UI watcher with score-gated permanent auto-bans, dynamic web dashboard, zero npm deps;
+Score-based CrowdSec LAPI watcher with score-gated permanent auto-bans, dynamic web dashboard, zero npm deps;
 Docker image + Compose deployment.
 
-Watches your **CrowdSec Web UI** and permanently bans aggressive, recidivist attacker IPs from foreign countries —
+Watches your **CrowdSec LAPI** and permanently bans aggressive, recidivist attacker IPs from foreign countries —
 with a scored candidate list, one-click Ban/Unban for everything else, and a dynamic web UI fed by live cycles. It also
 imports IP blocklists (a dedicated **Blocklists** tab, one default row for the boestad abuseipdb feed): every listed public IP is permanent-banned on arrival with that row's scenario
 (default `blocklist/permaban`), each URL re-downloads on its own interval set in minutes/hours, and IPs missing from **every refreshing list** are unbanned after the configured grace window.
 
 > **Warning — vibe-coded project.** This repository is AI-generated/assisted, experimental and continuously evolving. It has not received a formal code review, security audit, production QA cycle, or performance guarantee. Use it at your own risk on trusted networks only.
 
-Built for one self-hosted CrowdSec instance with nginx HTTP Basic auth in front of the Web UI (the Web UI's own auth
-disabled — that is the setup `https://crowdsecwebui.example.com` stands for below), and fully configurable to any Web
-UI. **Zero npm dependencies** — only `node:http` + the built-in `global fetch`, so it runs on any Node ≥ 18 with no
-install step.
+Built for one self-hosted CrowdSec instance speaking its local API (LAPI) over plain HTTP with a machine user
+(`cscli watchers add permaban` + a bouncer key — that is the setup `http://crowdsec-lapi.example.com:8080` stands for
+below), and fully configurable to any reachable LAPI. **Zero npm dependencies** — only `node:http` + the built-in
+`global fetch`, so it runs on any Node ≥ 18 with no install step.
 
 ## Run
 
@@ -28,8 +28,8 @@ Open **http://127.0.0.1:8780**. A scheduled task is the right way to start it at
 | `PERMABAN_PORT` | listening port (`8780`; `0` = an ephemeral one, used by the tests) |
 | `PERMABAN_HOST` | bind address (`127.0.0.1` locally; `0.0.0.0` in a container so the published interface answers) |
 | `PERMABAN_DATA_DIR` | data folder (dev/test hook, and `/data` in the container) |
-| `PERMABAN_BASE_URL` | Web UI base URL — seeds **only** on the first run (no `settings.json` yet); a saved file wins |
-| `PERMABAN_USERNAME` / `PERMABAN_PASSWORD` | seed credentials while no encrypted side file exists; a Save in Settings writes them encrypted and takes over |
+| `PERMABAN_LAPI_URL` | LAPI base URL — seeds **only** on the first run (no `settings.json` yet); a saved file wins |
+| `PERMABAN_LAPI_MACHINE` / `PERMABAN_LAPI_PASSWORD` / `PERMABAN_LAPI_BOUNCER_KEY` | seed the machine user and bouncer key while no encrypted side file exists; a Save in Settings writes them encrypted and takes over |
 | `PERMABAN_WEBHOOK_URL` | webhook URL (ntfy topic, Discord webhook, …) — first run only |
 | `PERMABAN_WEBHOOK_FORMAT` | `text` / `json` / `discord` payload shape — first run only |
 | `PERMABAN_POLL_SECONDS` | cycle interval (min 5) — first run only |
@@ -42,8 +42,9 @@ always beat the environment on the next start.
 
 ## What it does
 
-Every 60 s (configurable) a cycle: fetches all alerts and ban decisions the Web UI exposes (paged, 200/page, expired
-included), stores them locally with **the full raw JSON of every event**, runs the imported-list refresh when it is due
+Every 60 s (configurable) a cycle: fetches all alerts and ban decisions the LAPI exposes (a 7-day window on the first
+run, incremental `since` afterwards; decisions through the bouncer stream), stores them locally with **the full raw
+JSON of every event**, runs the imported-list refresh when it is due
 (see *Imported lists*), scores every IP over the retained window (90 days by default), applies the ban policy,
 reconciles app-ban state, emits a snapshot to every connected browser.
 
@@ -66,10 +67,10 @@ Ban policy, in order:
 - The header **Auto-ban** master switch wins over everything: OFF = suggest-only for every candidate, applied instantly
   with no Save (`POST /api/autoban`).
 
-The local store is the recidivism memory (the Web UI keeps ~7 days). App-issued bans are tracked so they survive the
-Web UI's cache window; a decision deleted on the server disappears from the listing, the absence is detected inside
-the lookback window and marked expired locally, keeping the Banned view accurate — which also makes an externally
-unbanned IP a candidate again on the next cycle.
+The local store is the recidivism memory (the LAPI keeps ~7 days). App-issued bans are tracked so they survive the
+LAPI's window; a decision removed server-side comes back through the stream as an expired row (or is detected by its
+absence within the lookback window), is marked expired locally, keeping the Banned view accurate — which also makes an
+externally unbanned IP a candidate again on the next cycle.
 
 ## Imported lists
 
@@ -146,13 +147,13 @@ page header carrying the title of the active view, rounded bordered cards on sky
   and filter box: ip, country, scenario, origin, events, bans, score, created, expires, the tag — all matchable.
 - **Grid infinite scroll & batching** — each grid opens at one batch (batch-size select `1 / 10 / 25 / 50 / 100 / 250`, default 25) and appends the next batch with a fade-in animation as the scroll sentinel enters the viewport (`IntersectionObserver`, 200px prefetch). Sorting and filtering run over the whole list, so a store of 60k decisions stays responsive; a filter or header click restarts the window at the top of the active order (proven by `Grid_ScrollWindowAppendsBatchesAndFades`). A `Load more` button and `Loaded 1–x sur N` range sit under the table.
 - **Per-IP viewer** — clicking any IP cell in Candidates or Banned opens a profile modal: score + events/scenarios/bans,
-  ban state, and every stored event for that IP with its **full raw JSON** as received from the Web UI API.
+  ban state, and every stored event for that IP with its **full raw JSON** as received from the LAPI.
 - **Export links** — one-click downloads of exactly what the grids show: `candidates.csv` / `banned.csv`,
   `candidates.json` / `banned.json`, and the whole history as `events.ndjson`. Each export runs a cycle first, so the file
   is current; RFC-4180 CSV with quoted fields.
 - **Activity log** — rolling log newest-first, colored by severity: sync muted, auto-ban accent, failure red. Lines are
   the same wording as the classic tray app (`AUTO-BANNED ip — recidivist (3 bans)`, `Marked N decision(s) expired …`).
-- **Settings** — connection card (URL / username / password / poll interval / Test connection), auto-ban switches with a
+- **Settings** — connection card (CrowdSec LAPI URL / machine id / bouncer key / machine password / poll interval / Test connection), auto-ban switches with a
   live one-line summary of how the safe list is treated right now, score weights + formula preview, safe list & gate
   threshold, candidate rules, global ban length/prefix/scenario/retention, data folder line. The **Blocklists** sidebar tab
   is its own view: each row = enabled switch, URL, scenario (`blocklist/permaban` default), refresh interval in minutes, unban grace from the first *global* refreshed absence, per-cycle cap, and × remove; **+ Add list** appends one blank row.
@@ -164,7 +165,7 @@ page header carrying the title of the active view, rounded bordered cards on sky
 | `GET /events` | SSE: `hello` frame (store warning **and the last cycle snapshot**, so a loading/reconnecting page paints at once), then one full snapshot per cycle |
 | `GET /api/state` | settings, activity log, store mode, data folder, live store warning, **the last cycle snapshot** (`cycle`, null before the first cycle) |
 | `POST /api/refresh` | run a cycle now, returns its snapshot |
-| `POST /api/ban {ip}` | permanent ban on the Web UI, then refresh so it lands in Banned |
+| `POST /api/ban {ip}` | permanent ban through the LAPI (manual alert + decision), then refresh so it lands in Banned |
 | `POST /api/unban {decisionId}` | delete that decision server-side, then refresh |
 | `POST /api/settings` | apply + persist settings (credentials never land in `settings.json`) |
 | `POST /api/autoban {enabled}` | master switch, instantly |
@@ -181,11 +182,11 @@ Everything lives in `%LOCALAPPDATA%\PermaBanNode\`:
 
 | File | Content |
 |---|---|
-| `settings.json` | all settings **except** credentials — camelCase keys: `baseUrl`, `username`(empty), `password`(empty), `pollIntervalSeconds`, `webUiLookbackHours`, `safeCountries`, `autoBanEnabled`, `permanentDuration`, `banScenario`, `banReasonPrefix`, `historyRetentionDays`, `notificationsEnabled`, `notifyWebhookUrl`, `notifyFormat`(`text`/`json`), `startMinimized`, `initialized`, `scoring{…}`, `blocklists: [{url, enabled, banScenario(default blocklist/permaban), refreshMinutes≥1, unbanMinutes≥0, capPerCycle≥1}]` — canonical rows from the dedicated tab; URL-empty rows never persist |
-| `credentials.enc` + `key.bin` | username/password sealed with AES-256-GCM under a per-user random key file — the portable stand-in for DPAPI, which Node cannot reach. A corrupt/foreign side file leaves credentials empty; nothing crashes. |
+| `settings.json` | all settings **except** credentials — camelCase keys: `lapiUrl`, `lapiMachine`, `lapiPassword`(empty), `lapiBouncerKey`(empty), `pollIntervalSeconds`, `webUiLookbackHours`, `safeCountries`, `autoBanEnabled`, `permanentDuration`, `banScenario`, `banReasonPrefix`, `historyRetentionDays`, `notificationsEnabled`, `notifyWebhookUrl`, `notifyFormat`(`text`/`json`), `startMinimized`, `initialized`, `scoring{…}`, `blocklists: [{url, enabled, banScenario(default blocklist/permaban), refreshMinutes≥1, unbanMinutes≥0, capPerCycle≥1}]` — canonical rows from the dedicated tab; URL-empty rows never persist |
+| `credentials.enc` + `key.bin` | machine user + bouncer key sealed with AES-256-GCM under a per-user random key file — the portable stand-in for DPAPI, which Node cannot reach. A corrupt/foreign side file leaves credentials empty; nothing crashes. |
 | `events.ndjson` + `state.json` | append-only event log (full raw JSON per event) plus the compacted overlay: auto-bans, notified IPs, locally-expired decision ids, retention-deleted keys, the **lifetime count of app-issued bans** (`autoBansTotal`), and what imported rows own — each tracked IP's added timestamp + first *global* absence (when its `sources` URLs all let go) with `source` set; plus `blockLists`, one `{url,at}` schedule stamp for every URL whose real download succeeded. Full rewrite when either grows past 20 000 lines. ISO-8601 UTC strings, so day buckets and "older than" are plain string ordering |
 
-Rows are keyed **source + kind + id**: the Web UI numbers its alert and decision tables independently (both start at 1), so
+Rows are keyed **source + kind + id**: the LAPI numbers its alert and decision tables independently (both start at 1), so
 alert 12 and decision 12 are two different rows arriving in one fetch — keying on `source:id` alone let a later write
 overwrite the other silently, and the history export, per-IP counts/scores and the Banned view all lost data. Dates are
 normalized at ingest: an unparseable `created_at` becomes the ingest time, a non-ISO `detail.expiration` (duration strings
@@ -200,15 +201,15 @@ that resurfaces on the next cycle, so there is no migration step.
 the previous weight.
 
 Startup resilience matches the classic app's store chain: a launch that cannot write the data folder opens the real
-history **read-only** (scoring, dashboard and Web UI bans keep working; nothing is recorded) and falls back to a scratch
+history **read-only** (scoring, dashboard and LAPI bans keep working; nothing is recorded) and falls back to a scratch
 folder in `%TEMP%\PermaBanNode` when there is nothing readable. Every write method (`append`, purge, mark expired,
 record auto-ban, remove auto-ban, mark notified) is a silent no-op in read-only mode, so an app-banned IP recorded
 before the folder locked still blocks a second ban POST for that launch; `settings.json` writes are try/catch'd and only
 logged. The reason is printed on stdout and shown as banner + activity line naming which store mode engaged.
 
-## Web UI lookback window
+## Lookback window
 
-The Web UI exposes data going back `crowdsec.sync.lookback` (default **168 h / 7 days**). Consequences, all handled:
+The LAPI exposes data going back `crowdsec.sync.lookback` (default **168 h / 7 days**). Consequences, all handled:
 local store is the long-term memory; app-issued 100-year bans eventually leave the listing but stay known locally
 (marked invisible-but-valid); deleted decisions are detected by their absence *within the lookback window*; dashboard
 series come from the retained store, not the 7-day window. **Recommendation:** raise `crowdsec.sync.lookback` (e.g.
@@ -217,16 +218,18 @@ series come from the retained store, not the 7-day window. **Recommendation:** r
 ## Incremental polling (big deployments)
 
 A deployment that has accumulated hundreds of thousands of alerts cannot afford to re-download them every cycle, so
-`source.fetchEvents(since)` windows the alert listing with `since_ts`: the store persists a watermark per stream in
-`state.json` (`since.alerts` / `since.decisions`), and each poll asks only for alerts created after it (pushed back one
-day because the API compares with `>=`, so same-second rows are never skipped). A malformed or missing stamp falls back
-to a full pull, and a failed page leaves the watermark untouched — history is never advanced past data we did not receive.
+`source.fetchEvents(since)` windows the alert listing with a `since` duration: the store persists a watermark per
+stream in `state.json` (`since.alerts` / `since.decisions`), and each poll asks only for alerts created after it
+(pushed back one day because the API compares with `>=`, so same-second rows are never skipped). A malformed or missing
+stamp falls back to a full pull (the 7-day window), and a failed page leaves the watermark untouched — history is
+never advanced past data we did not receive.
 
-Decisions are **not** windowed: `since_ts` filters on creation time, while a ban row changes when it expires, so every
-active decision must be re-read (that listing stays small because CrowdSec's own lookback caps it). Two more guards keep
-one poll cheap: the Banned grid in a cycle snapshot is capped at its newest 2000 rows (`bannedTotal` / `uniqueBannedIps`
-carry the exact counts of the whole set, and `/export/banned.csv|.json` still reads the whole store), and imported-list
-bans never join the webhook alert.
+Decisions ride a different stream: each poll pulls the bouncer delta (`GET /v1/decisions/stream`), which reports every
+decision created since the last pull **and** every one that expired or was deleted in the meantime — so a ban that
+came and went between two polls is still seen, kept as expired history that keeps the recidivism count honest. Only
+the first poll does a full resync (`?startup=true`). Two more guards keep one poll cheap: the Banned grid in a cycle
+snapshot is capped at its newest 2000 rows (`bannedTotal` / `uniqueBannedIps` carry the exact counts of the whole set,
+and `/export/banned.csv|.json` still reads the whole store), and imported-list bans never join the webhook alert.
 
 ## Architecture
 
@@ -235,7 +238,8 @@ core/source.js  →  core/store.js  →  core/scoring.js  →  core/rules.js  �
  (CrowdSecSource)   (EventStore)      (scoreProfiles)     (evaluate)        (the seam)          HTTP + SSE + UI
 ```
 
-- `source.js` — Basic-auth paged fetch, ban/unban POSTs, typed auth/source exceptions; pluggable for other sources.
+- `source.js` — machine-login fetch against the LAPI (alerts + bouncer decision stream), ban via one manual alert per
+  IP, unban via decision DELETE, typed auth/source exceptions; pluggable for other sources.
 - `store.js` — append-only log + overlay files; aggregates (**one pass** over the rows — counters, distinct scenarios and the
   most-recent-country tie-break in a single walk, since the deployment holds hundreds of thousands of rows and every cycle
   reads them), daily counts and scenario totals served from an incrementally maintained day index (`addDayRows` on ingest,
@@ -251,7 +255,7 @@ core/source.js  →  core/store.js  →  core/scoring.js  →  core/rules.js  �
 - `pipeline.js` — fetch → upsert → retention → liveness sync → imported-list refresh (when due) → score → rules →
   auto-ban + list bans → notify → reconcile → snapshot, one cycle at a time (joins an in-flight cycle like a semaphore),
   30 s backoff on source failure; emits each snapshot to SSE clients via `onCycle`. A long cycle is never silent: `progress(line)`
-  feeds both the activity log and `onProgress` with one line per fetched page, per rule auto-ban and the closing duration.
+  feeds both the activity log and `onProgress` with one line per fetched stream, per rule auto-ban and the closing duration.
 - `format.js` — en-US grouped numbers (`n0`), reason strings, duration text.
 - `public/charts.js` — the dashboard geometry as pure functions: √-scaled bar heights (`∝ √events`, normalized to the series
   max, so big days stay distinguishable), minimum visible stub per event-day, muted zero-day stubs, number positions above
@@ -267,16 +271,16 @@ core/source.js  →  core/store.js  →  core/scoring.js  →  core/rules.js  �
 ## Tests
 
 ```powershell
-node --test tests/        # 108 offline tests — no real server, no network beyond localhost; every imported-list fixture uses an injectable per-URL fetcher
+node --test tests/        # 136 offline tests — no real server, no network beyond localhost; every imported-list fixture uses an injectable per-URL fetcher
 ```
 
-rules **11**, scoring **7** (candidate flags included), store **22** (read-only mode, scratch fallback, compaction,
+rules **11**, scoring **7** (candidate flags included), store **27** (read-only mode, scratch fallback, compaction,
 per-IP profile with raw JSON, garbage dates from the API normalized, alert and decision rows at the same id kept apart,
 the lifetime ban counter counting issuances only + surviving reloads, and imported-list overlay round-trips — per-URL source sets, global absence when all refreshing lists let go, presence in one row closes the window, unban completing ownership *and* the app-ban flag, every URL's `{url,stamp}` schedule restored on relaunch, all frozen under a read-only launch),
-pipeline **15** (baseline, no double ban, external unban, safe-list gate, master switch, read-only cycle, plus five blocklist flows: row scenario `blocklist/permaban` bans every public list IP & counts lifetime; URL/stamp schedule gating + immediate same-cycle unban by its live decision id; one URL's cap spreading its own big listing over cycles; never adopting an active ban somebody else issued; multi-list union presence and longest configured grace wins the global window — a webhook-policy flow proving imported-list bans/unbans never reach the notifier while rule auto-bans still do, a snapshot-size flow where 2001 active decisions deliver only 2000 rows while `bannedTotal`/`uniqueBannedIps` keep the exact totals, and a progress-line flow where each fetched page, each rule auto-ban and the closing cycle duration reach both `onProgress` and the activity log), source **4** (paged reads with per-stream watermarks — including one visible "Fetching /api/alerts: page n/N, k row(s) so far" line per page —, the incremental `since_ts` alert poll that skips history it already holds, an unparsable stamp falling back to a full pull, ban/unban round-trips answering like the real Web UI), server **6** — the E2E spawns the real `server.js` on an ephemeral port (`PERMABAN_PORT=0`) with the poll
-loop parked (`PERMABAN_START_PAUSED=1`, production never sets it) against a mock nginx-Basic Web UI and asserts what a
-browser sees: static HTML/CSS/JS bytes, SSE frames in order — the cycle's `progress` frames included, one per fetched page
-plus the rule auto-ban and the closing duration, each carrying its own timestamp —, one-click Ban/Unban round-trip, `/healthz` + profile +
+pipeline **29** (baseline, no double ban, external unban, safe-list gate, master switch, read-only cycle, plus five blocklist flows: row scenario `blocklist/permaban` bans every public list IP & counts lifetime; URL/stamp schedule gating + immediate same-cycle unban by its live decision id; one URL's cap spreading its own big listing over cycles; never adopting an active ban somebody else issued; multi-list union presence and longest configured grace wins the global window — a webhook-policy flow proving imported-list bans/unbans never reach the notifier while rule auto-bans still do, a snapshot-size flow where 2001 active decisions deliver only 2000 rows while `bannedTotal`/`uniqueBannedIps` keep the exact totals, and a progress-line flow where each fetched stream, each rule auto-ban and the closing cycle duration reach both `onProgress` and the activity log), source **9** (the first-run full resync mapping both streams and their watermarks, the delta pull with its server-side cursor and garbage-tolerance, `since` as a Go duration pushed back one day, the value-filtered active-bans lookup, one manual alert per ban with CIDR range scope, server-side unban idempotent on a missing id, relogin-once on token expiry — and the two visible progress lines `Alerts: n row(s) since D.` / `Decisions: full resync|delta — a active, b expired.`), server **6** — the E2E spawns the real `server.js` on an ephemeral port (`PERMABAN_PORT=0`) with the poll
+loop parked (`PERMABAN_START_PAUSED=1`, production never sets it) against a mock LAPI and asserts what a
+browser sees: static HTML/CSS/JS bytes, SSE frames in order — the cycle's `progress` frames included, one per fetched
+stream plus the rule auto-ban and the closing duration, each carrying its own timestamp —, one-click Ban/Unban round-trip, `/healthz` + profile +
 export routes; plus settings persistence with encrypted credentials (webhook fields included, **and canonical `blocklists` rows — URL/enabled/scenario/refresh/unban/cap — in the Settings round-trip and first-row env seeding including `PERMABAN_BLOCKLIST_SCENARIO`**),
 env-seeding on first run —
 including that an **empty** env var leaves the default alone (`PERMABAN_POLL_SECONDS: ''` must not invent a 5 s cycle),
@@ -287,7 +291,7 @@ as stubs on the axis, the spike keeping small days visible, scenario labels pref
 between two polls gets that snapshot in its single `hello` frame, so loading a tab needs no "Refresh now" click. **sort** 6
 (numeric high-first first click, stable ties, string columns, filter), **notify** 12 (text/json bodies, `asciiHeader`, ntfy
 POST shape, plus Discord: `{content}` payload, the legacy `{title,message}` body rejected with HTTP 400, long alerts split
-under the 2000-character limit, line packing, URL detection, and chunked multi-line alerts) and **ui** 8 — the static files are checked against the server: every id used by `app.js` exists in
+under the 2000-character limit, line packing, URL detection, and chunked multi-line alerts) and **ui** 11 — the static files are checked against the server: every id used by `app.js` exists in
 `index.html`, every `data-key` grid column is a real snapshot field, every export link matches a route, `app.js`'s relative
 imports resolve to real served files (`sort.js`, `charts.js`) with the sparkline `viewBox` matching the module's constants;
 the chart module itself is executed here — `shortScenario` strips both `crowdsecurity/` and `crowdsecurity:` (near-misses
@@ -297,7 +301,7 @@ is a baseline) inside the box, dates sit under the axis, track widths keep relat
 section sits inside a `guard`. It also pins the load path: `/api/state` includes `cycle`, `loadState()` renders it, and the
 SSE `hello` handler renders `d.cycle` — a fresh tab never waits for a poll or a click.
 
-**render** 3 — `public/app.js` runs in Node under a minimal DOM shim (elements created on demand, `innerHTML`/`viewBox`
+**render** 4 — `public/app.js` runs in Node under a minimal DOM shim (elements created on demand, `innerHTML`/`viewBox`
 recorded), so the render path a browser takes is verified without a browser: imports resolve for real, every day of the
 window gets its bar **and** its printed number inside the box, numbers clear their bar tops, scenario labels reach the DOM
 prefix-free with the full name in the tooltip, and grids render exactly as many rows as the snapshot sends (cycle A
@@ -315,7 +319,7 @@ both full and compressed form (stored lowercase), `fe80`/`ff*`/`fc|fd` ranges dr
 URL forms rejected; empty/comment-only input yields nothing. The download seam is never exercised against the network:
 the pipeline tests inject their own fetcher.
 
-**grid** 5 — `public/app.js` under the same shim, this time with `<th data-key>` header cells (click handlers, `data-numeric`, the
+**grid** 6 — `public/app.js` under the same shim, this time with `<th data-key>` header cells (click handlers, `data-numeric`, the
 ▲/▼ indicator) and both filter inputs, so real header clicks and typed text drive the page's own code. Every column of both grids is
 sorted on a first click in the right direction (numbers high-first, text low-first, empty values first ascending / last descending),
 the displayed cell order follows the sorted rows, a second click reverses it, ties keep the server's ranking, and only the active header
@@ -359,8 +363,8 @@ already grants 568 (the usual case for shared app folders), there is nothing to 
 runs: the store opens the history read-only, the banner names the mode and `/healthz` stays green, nothing is recorded.
 
 Deploy: merge into `main` (or run the workflow), pull `:latest` on the host, set `image:` in `compose.yaml`, pick the volume
-(named volume = nothing to do; bind mount = chown for 568 once), fill in `PERMABAN_BASE_URL`, `PERMABAN_USERNAME`,
-`PERMABAN_PASSWORD` (+ `PERMABAN_WEBHOOK_URL` / `PERMABAN_WEBHOOK_FORMAT` for webhook pushes) — as env they seed settings on the first run only, and a Save
+(named volume = nothing to do; bind mount = chown for 568 once), fill in `PERMABAN_LAPI_URL`, `PERMABAN_LAPI_MACHINE`,
+`PERMABAN_LAPI_PASSWORD`, `PERMABAN_LAPI_BOUNCER_KEY` (+ `PERMABAN_WEBHOOK_URL` / `PERMABAN_WEBHOOK_FORMAT` for webhook pushes) — as env they seed settings on the first run only, and a Save
 in Settings writes them encrypted into the volume (`credentials.enc` + `key.bin`). Keep values out of any compose file you
 share or commit (`.env` with `${VAR}` references). Open `http://<host>:8780`: one instance per port — a second bind on 8780
 fails, by design. A redeploy picks up the new image: `docker compose pull && docker compose up -d` (or pull + redeploy in
@@ -398,12 +402,12 @@ and `/healthz` stays green (see *Data & configuration*). `package.json` at the r
 Layout: everything lives at the repository root — `server.js`, `core/` (source, store, settings, scoring, rules, blocklist, pipeline, format), `public/`, `tests/`, `Dockerfile`,
 `compose.yaml`, `package.json`, `.dockerignore`, plus this `README.md`, `LICENSE`, `.gitignore`, `.gitattributes`, and the
 publishing workflow under `.github/workflows/`. The Docker build context is the root, and `.dockerignore` keeps `tests/`,
-markdown, `Dockerfile` and `compose.yaml` out of the image. Nothing personal ships in the code — no credentials, no real Web
-UI hostname, no webhook topic, no registry token. The two exceptions are the image name, by design: `compose.yaml`'s `image:`
+markdown, `Dockerfile` and `compose.yaml` out of the image. Nothing personal ships in the code — no credentials, no real
+LAPI hostname, no webhook topic, no registry token. The two exceptions are the image name, by design: `compose.yaml`'s `image:`
 line and the workflow's `IMAGE:` line both point at your private ghcr package (replace them before publishing a fork):
 
-- `DEFAULT_SETTINGS.baseUrl` is the placeholder `https://crowdsecwebui.example.com`; set your own URL in Settings or
-  seed it on the first run with `PERMABAN_BASE_URL`. Same for the compose file's env values.
+- `DEFAULT_SETTINGS.lapiUrl` is the placeholder `http://crowdsec-lapi.example.com:8080`; set your own URL in Settings or
+  seed it on the first run with `PERMABAN_LAPI_URL`. Same for the compose file's env values.
 - `youruser` in `package.json` scripts and the examples above is a placeholder, yours to replace with your registry
   account; ghcr image names must stay lowercase. The `compose.yaml`/workflow image lines carry the owner's real lowercase
   name as committed.
@@ -414,22 +418,22 @@ line and the workflow's `IMAGE:` line both point at your private ghcr package (r
 Publishing hygiene:
 
 - Credentials never enter the repo or `settings.json`: they are entered in Settings (or seeded with
-  `PERMABAN_USERNAME`/`PASSWORD`) and land encrypted in `credentials.enc` under a per-user `key.bin` on the volume.
-  A compose file you share publicly must keep `PERMABAN_USERNAME` / `PERMABAN_PASSWORD` empty.
+  `PERMABAN_LAPI_MACHINE`/`PASSWORD`/`BOUNCER_KEY`) and land encrypted in `credentials.enc` under a per-user `key.bin` on the volume.
+  A compose file you share publicly must keep `PERMABAN_LAPI_PASSWORD` / `PERMABAN_LAPI_BOUNCER_KEY` empty.
 - A webhook URL **is** a secret — anyone who knows an ntfy topic can post to it, and a Discord webhook token lets
   anyone post into your channel. Keep `notifyWebhookUrl` in Settings only, never in a committed `compose.yaml`.
 - Publishing through the workflow needs no registry token (the job uses `GITHUB_TOKEN` with `packages: write`). A manual
   push needs a GitHub PAT scoped to `read:packages` + `write:packages`, and each deploy host pulls with a `read:packages`
   PAT; on Docker Hub use an **Access Token** (Account Settings → Security) instead of the account password. Set the repository private if
   you want it invisible (`ghcr.io/youruser/crowdsec-permaban` is private by default; on Docker Hub flip
-  **Settings → Change Repository Visibility → Private**), and keep your Web UI hostname out of README, compose file
+  **Settings → Change Repository Visibility → Private**), and keep your LAPI hostname out of README, compose file
   and commit messages before publishing.
 - Env seeding is first-run only: empty/unset `PERMABAN_*` values leave the built-in defaults alone (`PERMABAN_POLL_SECONDS: ''`
   does not invent a 5 s cycle), and any settings you Save in the UI beat the environment on the next start — so an
   accidentally committed env value cannot silently reconfigure a fork.
-- The app has **no login of its own**: `username`/`password` are the credentials it uses against your Web UI, not a
+- The app has **no login of its own**: the machine user and bouncer key are the credentials it uses against your LAPI, not a
   gate in front of port 8780. Bind to `127.0.0.1` locally, keep the container's published port on a trusted network,
-  and put nginx HTTP Basic auth (or a reverse-proxy login) in front of it — that is the setup this project runs with.
+  and put a reverse proxy (or firewall rules) in front of it if the port must be exposed — that is the setup this project runs with.
 
 ## Notes & limits
 
@@ -441,17 +445,17 @@ Publishing hygiene:
   a human reads. Gated by `notificationsEnabled`, failures land as `NOTIFY FAILED …`.
   Run exactly one instance — port 8780 gives `EADDRINUSE` on a second bind; there is no
   Run-key startup entry in this edition.
-- Credentials are entered once in Settings (or seeded with `PERMABAN_USERNAME`/`PASSWORD`) and live encrypted for
+- Credentials are entered once in Settings (or seeded with `PERMABAN_LAPI_MACHINE`/`PASSWORD`/`BOUNCER_KEY`) and live encrypted for
   **this** user/machine key pair (`key.bin`).
 - The first cycle establishes a baseline: existing candidates are recorded silently (no notification storm), then
   `initialized` is persisted. Later cycles stay cheap on a big deployment: the alert listing is pulled incrementally
-  (`since_ts` + a watermark persisted in `state.json`), one `activeDecisions()` scan feeds both reconcile and the Banned
+  (`since` + a watermark persisted in `state.json`), one decision-stream pull feeds both reconcile and the Banned
   view, and a cycle snapshot carries only the newest 2000 ban rows — so numbers appear within seconds, not minutes.
 - Heights are √-scaled (`∝ √events`, normalized to the series max) and each bar's exact number is printed above it (no
   axis ticks): one huge day cannot swallow the small ones, neighbouring big days stay distinguishable, quiet days stay
   visible stubs on the axis. Top-scenario row labels drop the `crowdsecurity/` prefix; the tooltip keeps the full name.
-  Recidivism counts stored bans, so an IP banned before the first cycle has only what the Web UI window shows.
-- The Web UI overwrites displayed `reason` of manual decisions with the scenario name (`manual/web-ui`); the full reason
+  Recidivism counts stored bans, so an IP banned before the first cycle has only what the LAPI window shows.
+- The LAPI labels manual decisions with their scenario name (`manual/web-ui`); the full reason
   stays in `auto_bans`.
 - The legacy C# edition (WPF tray app) is gone completely — projects, its archived store (`%LOCALAPPDATA%\PermaBan`)
   and the backup zip have all been deleted. Nothing from it is imported; history starts fresh at

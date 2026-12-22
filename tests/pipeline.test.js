@@ -11,7 +11,7 @@ import { Pipeline, resyncDue } from '../core/pipeline.js';
 
 const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'perma-pipe-'));
 const settings = (over = {}) => ({
-  baseUrl: 'http://mock', username: 'u', password: 'p', pollIntervalSeconds: 60, webUiLookbackHours: 168,
+  lapiUrl: 'http://mock', lapiMachine: 'u', lapiPassword: 'p', lapiBouncerKey: 'bk', pollIntervalSeconds: 60, webUiLookbackHours: 168,
   safeCountries: ['FR'], autoBanEnabled: true, permanentDuration: '876000h', banScenario: 'manual/web-ui',
   banReasonPrefix: 'permaban', historyRetentionDays: 90, notificationsEnabled: true, initialized: false,
   blocklists: [],   // dedicated-tab rows are the canonical schema; fixture helpers set arrays below, harness fetcher injects list text offline
@@ -26,7 +26,7 @@ const banDecision = (id, ip, ts, { expired = false, country = '' } = {}) =>
   ({ source: 'crowdsec', kind: 'decision', id, ip, ts, decisionType: 'ban', decisionAction: 'ban', expired, country });
 
 // `serverBans` is the server-side ground truth for the pre-POST check (`findActiveBans` in core/source.js): a map
-// ip → scenarios of the active bans the Web UI currently holds for that IP. The pipeline adopts only when one of
+// ip → scenarios of the active bans LAPI currently holds for that IP. The pipeline adopts only when one of
 // those scenarios is its own; a foreign ban no longer holds the rule ban back. Tests seed it to reproduce a
 // deployment where the polled listing never shows a decision the server actually has (capped listing).
 function mockSource(events, serverBans = new Map()) {
@@ -93,7 +93,7 @@ test('SecondRun_NoDoubleBan_AndBannedIpLeavesTheCandidateList', async () => {
   await h.pipeline.runCycle();                       // cycle 1 issues the permanent ban
   assert.equal(h.source.calls.length, 1);
 
-  // Cycle 2: the Web UI lists the new active decision → the IP is in the Banned view, not a candidate, and the
+  // Cycle 2: the LAPI lists the new active decision → the IP is in the Banned view, not a candidate, and the
   // store guard means no second POST.
   h.source.setEvents([...seeds(), banDecision(100, '1.2.3.4', new Date().toISOString(), { country: 'US' })]);
   const r2 = await h.pipeline.runCycle();
@@ -101,7 +101,7 @@ test('SecondRun_NoDoubleBan_AndBannedIpLeavesTheCandidateList', async () => {
   assert.ok(r2.banned.some((b) => b.ip === '1.2.3.4' && b.autoBannedByApp));
   assert.equal(h.source.calls.length, 1);
 
-  // The ban expires on the Web UI: the liveness sync marks it expired, so the recidivist re-enters the candidate
+  // The ban expires server-side: the liveness sync marks it expired, so the recidivist re-enters the candidate
   // list (already app-banned → no POST this cycle), and the reconcile pass clears the app state.
   h.source.setEvents([...seeds(), banDecision(100, '1.2.3.4', new Date().toISOString(), { expired: true })]);
   const r3 = await h.pipeline.runCycle();
@@ -131,7 +131,7 @@ test('ExternalUnban_ClearsTheAppBanState', async () => {
   assert.ok(h.store.isAutoBanned('5.6.7.8'));
   assert.equal(h.source.calls.length, 1);
 
-  // The Web UI lists no decision for that IP any more (unbanned on the server) → reconcile must drop the state.
+  // The LAPI lists no decision for that IP any more (unbanned on the server) → reconcile must drop the state.
   h.source.setEvents([alert(1, '5.6.7.8', 10, 's', '2026-11-04T09:00:00.000Z', 'DE')]);
   await h.pipeline.runCycle();
   assert.ok(!h.store.isAutoBanned('5.6.7.8'));
@@ -300,7 +300,7 @@ test('BlocklistSchedule_RefreshesOnlyWhenDue_AndUnbansAfterTheConfiguredWindow',
   await h.pipeline.runCycle();                                  // cycle 1: both IPs banned, schedule stamped under URL_A
   assert.equal(fetchCalls.length, 1);
 
-  // The live Web UI now lists the two decisions — this is what an unban-by-id lookup reads.
+  // The live LAPI now lists the two decisions — this is what an unban-by-id lookup reads.
   h.source.setEvents([
     banDecision(100, '198.51.100.4', new Date().toISOString()),
     banDecision(101, '5.6.7.8', new Date().toISOString()),
@@ -355,7 +355,7 @@ test('BlocklistCap_AppliesTheListOverSeveralCycles', async () => {
 
 // A decision the list did not issue is never adopted: leaving the lists must not unban someone else's ban.
 test('Blocklist_DoesNotAdoptForeignActiveDecisions', async () => {
-  const h = harness([banDecision(200, '7.7.7.7', new Date().toISOString())],   // active ban created by the Web UI
+  const h = harness([banDecision(200, '7.7.7.7', new Date().toISOString())],   // active ban created outside the app
     listSettings(), async () => '# only a foreign ban\n7.7.7.7');
 
   const r = await h.pipeline.runCycle();
@@ -385,7 +385,7 @@ test('BlocklistsUnion_PresenceProtects_AndLongestGraceWinsTheGlobalWindow', asyn
   assert.equal(r1.blocklistAdded, 1);
   assert.deepEqual(h.source.calls.map((c) => c.ip), [IP]);          // exactly one permanent ban for two lists claiming it
   assert.equal(h.source.calls[0].scenario, 'blocklist/abuseA');     // row A (the URL that banned the fresh IP) used its own configured scenario
-  h.source.setEvents([banDecision(10, IP, new Date().toISOString())]);   // the live Web UI now shows a decision: unban lookups read this
+  h.source.setEvents([banDecision(10, IP, new Date().toISOString())]);   // the live LAPI now shows a decision: unban lookups read this
 
   contents.set(A, '');                                             // cycle 2: row A refreshes WITHOUT the IP; row B presence keeps the entry protected
   h.store.setListSync(A, OLD); h.store.setListSync(B, OLD);        // force both URLs' own schedule stamps into the past (same rows)
@@ -458,7 +458,7 @@ test('ProgressLines_ReportEachFetchedPage_AndTheCycleDuration', async () => {
 });
 
 // ── server-side ground truth for auto-bans (the live Discord flood): the deployment's decision listing is capped, so
-// an old active decision lives on the server forever without entering the store, and the Web UI silently dedups a
+// an old active decision lives on the server forever without entering the store, and the LAPI silently dedups a
 // repeat POST — the store says "not banned" cycle after cycle while the server holds the ban. The old code re-POSTed
 // and re-announced "auto-ban issued" on alternate cycles, forever; the fix asks the server before posting and adopts
 // — but only when the decision carries one of the app's own scenarios (the coexistence tests below).

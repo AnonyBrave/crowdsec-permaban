@@ -19,6 +19,17 @@ export function parseDurationHours(dur) {
   return head[1] ? -hours : hours;
 }
 
+/// Milliseconds → Go duration string ("25h3m12s", always all three units). CrowdSec's LAPI `since` filter accepts
+/// Go durations only — an ISO stamp answers 500 — so every window the client sends is spelled this way.
+export function goDurationFromMs(ms) {
+  const total = Math.floor(Number(ms) / 1000);
+  if (!Number.isFinite(total) || total <= 0) return '0h0m0s';
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  return `${h}h${m}m${s}s`;
+}
+
 /// 🔴 for a permanent ban (90 days or more), 🟠 for a shorter one. An unparseable or negative duration counts as
 /// permanent: every app auto-ban carries `permanentDuration`, and CrowdSec spells "forever" with negatives.
 export function banEmoji(duration) {

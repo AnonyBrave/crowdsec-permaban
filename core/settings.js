@@ -8,12 +8,13 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 
 export const DEFAULT_SETTINGS = {
-  // Placeholder only — set your own Web UI URL in Settings, or seed it on the first run with PERMABAN_BASE_URL.
-  baseUrl: 'https://crowdsecwebui.example.com',
-  username: '',
-  password: '',
+  // Placeholder only — set your own CrowdSec LAPI URL in Settings, or seed it with PERMABAN_LAPI_URL.
+  lapiUrl: 'http://crowdsec-lapi.example.com:8080',
+  lapiMachine: 'permaban',        // machine id: POST /v1/watchers/login → Bearer token, used for alerts + decision writes
+  lapiPassword: '',
+  lapiBouncerKey: '',             // bouncer API key (X-Api-Key): the decisions stream and per-IP listing need it — machine tokens get 403
   pollIntervalSeconds: 60,
-  webUiLookbackHours: 168,        // crowdsec.sync.lookback on the server; not exposed in the UI
+  webUiLookbackHours: 168,        // liveness window: decisions older than this are never force-expired; not exposed in the UI
   safeCountries: ['FR'],
   autoBanEnabled: true,
   permanentDuration: '876000h',   // Go ParseDuration, 100 years — no d/y allowed
@@ -118,9 +119,11 @@ export function scratchDataDirectory(env = process.env) {
 
 /// Container hook: environment variables seed settings on **first run** (no `settings.json` in the data folder
 /// yet), so a container app can be configured entirely from its compose file. Once settings have been saved in
-/// the UI, the file wins and PERMABAN_BASE_URL / PERMABAN_WEBHOOK_URL / PERMABAN_POLL_SECONDS are ignored.
-/// Credentials are the exception: they never sit in `settings.json`, so PERMABAN_USERNAME/PASSWORD keep seeding
-/// them while no encrypted side file exists (they land in credentials.enc on the first Save).
+/// the UI, the file wins and PERMABAN_WEBHOOK_URL / PERMABAN_POLL_SECONDS are ignored.
+/// Credentials are the exception: they never sit in `settings.json`, so PERMABAN_LAPI_PASSWORD /
+/// PERMABAN_LAPI_BOUNCER_KEY keep seeding them while no encrypted side file exists (they land in credentials.enc
+/// on the first Save). The LAPI fields are newer than the credentials: a settings.json from an older build never
+/// holds them, so their env vars seed while they are still at the shipped default — upgrade included.
 export function seedFromEnv(settings, env = process.env, { firstRun = true, seedCreds = true } = {}) {
   const applied = [];
   const setStr = (key, value) => {
@@ -130,12 +133,21 @@ export function seedFromEnv(settings, env = process.env, { firstRun = true, seed
   };
 
   // Credentials: no place in settings.json, so env keeps seeding them until Save writes the encrypted side file.
-  if (seedCreds && !settings.username) setStr('username', (env.PERMABAN_USERNAME ?? '').trim());
-  if (seedCreds && !settings.password) setStr('password', (env.PERMABAN_PASSWORD ?? '').trim());
+  if (seedCreds && !settings.lapiPassword) setStr('lapiPassword', (env.PERMABAN_LAPI_PASSWORD ?? '').trim());
+  if (seedCreds && !settings.lapiBouncerKey) setStr('lapiBouncerKey', (env.PERMABAN_LAPI_BOUNCER_KEY ?? '').trim());
+
+  // LAPI connection fields: seed while they are still at their shipped value (first run, or an upgrade from a
+  // build that never had them). A value saved in the UI always wins.
+  const seedIfDefault = (key, envName) => {
+    const raw = (env[envName] ?? '').trim();
+    const cur = String(settings[key] ?? '').trim();
+    if (raw && (cur === '' || cur === String(DEFAULT_SETTINGS[key]).trim())) setStr(key, raw);
+  };
+  seedIfDefault('lapiUrl', 'PERMABAN_LAPI_URL');
+  seedIfDefault('lapiMachine', 'PERMABAN_LAPI_MACHINE');
 
   // Everything else: first run only — there is no settings.json, so the compose file wins over defaults.
   if (firstRun) {
-    setStr('baseUrl', (env.PERMABAN_BASE_URL ?? '').trim());
     setStr('notifyWebhookUrl', (env.PERMABAN_WEBHOOK_URL ?? '').trim());
     // `PERMABAN_WEBHOOK_FORMAT` picks the payload shape once, so a Discord compose file works from first launch.
     const fmt = (env.PERMABAN_WEBHOOK_FORMAT ?? '').trim().toLowerCase();
@@ -210,8 +222,8 @@ export class SettingsStore {
     try {
       if (fs.existsSync(this.credentialsPath) && fs.existsSync(this.keyPath)) {
         const blob = JSON.parse(decrypt(this.credentialsPath, this.keyPath));
-        settings.username = blob.username ?? '';
-        settings.password = blob.password ?? '';
+        settings.lapiPassword = blob.lapiPassword ?? '';
+        settings.lapiBouncerKey = blob.lapiBouncerKey ?? '';
         this.credsLoaded = true;
       }
     } catch { /* unreadable credentials (different user/key/machine) → leave empty */ }
@@ -225,13 +237,13 @@ export class SettingsStore {
     const problems = [];
     try { fs.mkdirSync(this.dir, { recursive: true }); } catch (e) { problems.push(`mkdir ${this.dir}: ${e.message}`); }
 
-    const withoutCreds = { ...settings, username: '', password: '' };
+    const withoutCreds = { ...settings, lapiPassword: '', lapiBouncerKey: '' };
     try { fs.writeFileSync(this.settingsPath, JSON.stringify(withoutCreds, null, 2)); }
     catch (e) { problems.push(`settings.json: ${e.message}`); }
 
     try {
       const key = this._key();
-      encrypt(this.credentialsPath, key, JSON.stringify({ username: settings.username, password: settings.password }));
+      encrypt(this.credentialsPath, key, JSON.stringify({ lapiPassword: settings.lapiPassword, lapiBouncerKey: settings.lapiBouncerKey }));
     } catch (e) { problems.push(`credentials.enc: ${e.message}`); }
 
     this.warning = problems.length ? problems.join('; ') : null;

@@ -24,7 +24,7 @@ function headerList(tableId) {
 }
 
 // Settings shape `/api/state` carries on a fresh page; `cycle: null` keeps module init from painting rows.
-const STATE = { settings: { baseUrl: 'https://crowdsecwebui.example.com', username: 'u', password: 'p', pollIntervalSeconds: 60,
+const STATE = { settings: { lapiUrl: 'http://crowdsec-lapi.example.com:8080', lapiMachine: 'u', lapiPassword: 'p', lapiBouncerKey: 'bk', pollIntervalSeconds: 60,
   historyRetentionDays: 90, permanentDuration: '876000h', banReasonPrefix: 'permaban', banScenario: 'manual/web-ui',
   autoBanEnabled: true, notificationsEnabled: true, notifyWebhookUrl: '', notifyFormat: 'text', safeCountries: ['FR'],
   scoring: { recidivistBanThreshold: 3, aggressiveEventThreshold: 1000, aggressiveScenarioThreshold: 2, eventWeight: 1,

@@ -531,7 +531,8 @@ function banner(text, kind) {
 
 // ── settings form ────────────────────────────────────────────────────
 function fillSettingsForm(s) {
-  $('fBaseUrl').value = s.baseUrl; $('fUser').value = s.username; $('fPass').value = s.password;
+  $('fLapiUrl').value = s.lapiUrl; $('fMachine').value = s.lapiMachine;
+  $('fPass').value = s.lapiPassword; $('fBouncer').value = s.lapiBouncerKey;
   $('fPoll').value = s.pollIntervalSeconds; $('fRet').value = s.historyRetentionDays;
   $('fDur').value = s.permanentDuration; $('fPrefix').value = s.banReasonPrefix; $('fScenario').value = s.banScenario;
   $('fAutoBan').checked = s.autoBanEnabled; $('autoBanToggle').checked = s.autoBanEnabled;
@@ -554,7 +555,8 @@ function fillSettingsForm(s) {
 function collectForm() {
   const num = (id, fallback) => { const v = Number($(id).value); return Number.isFinite(v) ? v : fallback; };
   return {
-    baseUrl: $('fBaseUrl').value.trim(), username: $('fUser').value, password: $('fPass').value,
+    lapiUrl: $('fLapiUrl').value.trim(), lapiMachine: $('fMachine').value.trim(),
+    lapiPassword: $('fPass').value, lapiBouncerKey: $('fBouncer').value,
     pollIntervalSeconds: num('fPoll', settings.pollIntervalSeconds),
     historyRetentionDays: num('fRet', settings.historyRetentionDays),
     permanentDuration: $('fDur').value.trim() || settings.permanentDuration,
@@ -628,7 +630,7 @@ $('blockSaveBtn').addEventListener('click', async () => {
 
 $('testBtn').addEventListener('click', async () => {
   const r = await fetch('/api/test', { method: 'POST' }).then((x) => x.json());
-  $('settingsMsg').textContent = r.ok ? `Connection to ${settings.baseUrl} is live.` : `Test failed: ${r.message}`;
+  $('settingsMsg').textContent = r.ok ? `Connection to ${settings.lapiUrl} is live.` : `Test failed: ${r.message}`;
 });
 
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));

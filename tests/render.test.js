@@ -2,62 +2,37 @@
 // its imports resolve, `renderCycle` draws the charts into elements, and everything that gets produced is checked from the
 // strings app.js writes (bars, numbers, shortened scenario labels). A name used without importing (ReferenceError) shows up
 // here as a crash on module load, and guard() behaviour is proved by injecting failures — so one broken chart can never
-// blank out cards + charts + grids at once. Mock Web UI + real `server.js`, no network beyond localhost.
+// blank out cards + charts + grids at once. Mock LAPI + real `server.js`, no network beyond localhost.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { mockLapi, isoHoursFromNow, alert, decision } from './lapi-mock.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_JS = path.join(HERE, '..', 'server.js');
 const APP_JS = new URL('../public/app.js', import.meta.url);
 const HTML = fs.readFileSync(path.join(HERE, '..', 'public', 'index.html'), 'utf8');
 
-const CREDS = { username: 'u', password: 'p' };
-const BASIC = Buffer.from(`${CREDS.username}:${CREDS.password}`).toString('base64');
-const ALERT_IP = '203.0.1.13';   // 3 expired seed bans → recidivist candidate; today's alerts keep the series short
+const ALERT_IP = '203.0.1.13';   // 3 expired seed bans → recidivist candidate; recent alerts keep the series short
 
-// Mock Web UI: Basic auth on every request, paged alerts (one prefixed vendor scenario + one plain), decisions listing.
-// Both alerts land on the same day of the store → positive bar + quiet stubs. POST ban appends a live decision, exactly
-// as server.test.js does: the app-ban becomes an ACTIVE decision only when the Web UI lists it again, so a cycle that
-// bans shows the tag in Candidates (no row in Banned), and the NEXT cycle renders the Unban row. That two-cycle shape is
-// what renderCycle has to survive, and inventing "banned immediately" here would test a state production never sends.
-function mockWebUi() {
-  const alerts = [
-    { id: 1, created_at: '2026-11-06T10:00:00.000Z', scenario: 'crowdsecurity:sshd-max', events_count: 300, source: { ip: '198.51.100.7', cn: 'US' } },
-    { id: 2, created_at: '2026-11-06T11:00:00.000Z', scenario: 'ssh:bfs', events_count: 50, source: { ip: ALERT_IP, cn: 'US' } },
-  ];
-  const decisions = [10, 11, 12].map((id, i) => ({ id, value: ALERT_IP, created_at: `2026-11-0${3 - i}T09:00:00.000Z`,
-    expired: true, detail: { type: 'ban', action: 'ban', origin: 'crowdsec', expiration: `2026-11-0${4 - i}T09:00:00.000Z` } }));
-  let nextId = 100;
-
-  const server = http.createServer((req, res) => {
-    const j = (status, doc) => { res.writeHead(status, { 'content-type': 'application/json', connection: 'close' }); res.end(JSON.stringify(doc)); };
-    if (req.headers.authorization !== `Basic ${BASIC}`) return j(401, {});
-    const p = new URL(req.url, 'http://x').pathname;
-    if (p === '/api/auth/status') return j(200, { connected: true });
-
-    // POST /api/decisions: record the ban as a live decision and answer like the real Web UI ({ result: [id] }).
-    const collect = () => new Promise((r) => { let b = ''; req.on('data', (c) => { b += c; }); req.on('end', () => r(JSON.parse(b || '{}'))); });
-    if (p === '/api/decisions' && req.method === 'POST') {
-      collect().then((body) => {
-        const id = nextId++;
-        decisions.push({ id, value: body.ip, created_at: new Date().toISOString(), expired: false, scenario: body.scenario,
-          detail: { type: 'ban', action: 'ban', origin: 'crowdsec', expiration: '2126-11-06T09:00:00.000Z' } });
-        j(200, { result: [id] });
-      });
-      return;
-    }
-
-    const data = p === '/api/alerts' ? alerts : decisions;
-    j(200, { pagination: { page: 1, page_size: 200, total_items: data.length, total_pages: 1 }, data });
-  });
-  return new Promise((r) => server.listen(0, () => r({ server, port: server.address().port })));
-}
+// Mock LAPI (the shared one, tests/lapi-mock.js): two alerts landing on the same day of the store (one prefixed
+// vendor scenario on another IP, one plain on ALERT_IP) → positive bar + quiet stubs; three expired seed bans make
+// ALERT_IP a recidivist candidate. POST ban appends a live decision, exactly as server.test.js does: the app-ban
+// becomes an ACTIVE decision only when the next pull delivers it, so a cycle that bans shows the tag in Candidates
+// (no row in Banned), and the NEXT cycle renders the Unban row. That two-cycle shape is what renderCycle has to
+// survive, and inventing "banned immediately" here would test a state production never sends.
+const renderMock = () => mockLapi({
+  machine: 'u', password: 'p', bouncerKey: 'bk',
+  alerts: [
+    alert(1, isoHoursFromNow(-48), { scenario: 'crowdsecurity:sshd-max', events_count: 300, source: { ip: '198.51.100.7', cn: 'US' } }),
+    alert(2, isoHoursFromNow(-48), { scenario: 'ssh:bfs', events_count: 50, source: { ip: ALERT_IP, cn: 'US' } }),
+  ],
+  expired: [10, 11, 12].map((id) => decision(id, ALERT_IP, '-24h', { scenario: 'crowdsecurity/ssh-bf', origin: 'crowdsec' })),
+});
 
 const waitFor = async (fn, ms, msg) => {
   const t0 = Date.now();
@@ -112,8 +87,8 @@ const NUM = new Intl.NumberFormat('en-US');
 
 async function runUi() {   // shim + server: install globals, import the page's module; the test drives the cycles itself
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perma-render-'));
-  const mock = await mockWebUi();
-  const { child, port } = await startServer(dir, { PERMABAN_BASE_URL: `http://127.0.0.1:${mock.port}`, PERMABAN_USERNAME: CREDS.username, PERMABAN_PASSWORD: CREDS.password });
+  const mock = await renderMock();
+  const { child, port } = await startServer(dir, { PERMABAN_LAPI_URL: mock.url, PERMABAN_LAPI_MACHINE: 'u', PERMABAN_LAPI_PASSWORD: 'p', PERMABAN_LAPI_BOUNCER_KEY: 'bk' });
 
   const realFetch = globalThis.fetch;
   const { els, document, FakeEventSource, eventSources } = makeShim();
@@ -147,7 +122,7 @@ const countRows = (html) => (html.match(/<tr/g) ?? []).length;   // rows are <tr
 test('Ui_Render_AppDrawsChartsAndStripsPrefixesInShimDom', async () => {
   const { els, dir, child, mock, refresh, render, cleanup } = await runUi();
   try {
-    // Cycle A: ALERT_IP is auto-banned (US is foreign → permanent). The app tag lands in Candidates; the Web UI has not
+    // Cycle A: ALERT_IP is auto-banned (US is foreign → permanent). The app tag lands in Candidates; the next pull has not
     // listed the new decision yet, so Banned stays empty — pinning that here keeps both grids honest about cycle order.
     const snapA = await refresh(); render(snapA);
     assert.equal(snapA.connected, true, 'the cycle ran against the mock Web UI');
@@ -194,7 +169,7 @@ test('Ui_Render_AppDrawsChartsAndStripsPrefixesInShimDom', async () => {
 
     assert.ok(SVG_IDS.length >= 2, 'the page declares the svg hosts guard() handles');
   } finally {
-    cleanup(); child.kill(); mock.server.closeAllConnections?.(); await new Promise((r) => mock.server.close(() => r()));
+    cleanup(); child.kill(); await mock.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -230,7 +205,7 @@ test('Ui_Render_GuardIsolatesAFailingSection', async () => {
     guard('topScenarios', () => { throw new Error('boom'); });
     assert.ok(els.topScenarios.innerHTML.includes('<div') && els.topScenarios.innerHTML.includes('failed to render — boom'), 'div hint is not div markup');
   } finally {
-    cleanup(); child.kill(); mock.server.closeAllConnections?.(); await new Promise((r) => mock.server.close(() => r()));
+    cleanup(); child.kill(); await mock.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -259,7 +234,7 @@ test('Ui_LoadStatePaintsTheDashboardWithoutARefreshClick', async () => {
 
     assert.ok(els.dataDirLine.textContent.includes('mode'), `load did not report the data directory/mode: ${els.dataDirLine.textContent}`);
   } finally {
-    cleanup(); child.kill(); mock.server.closeAllConnections?.(); await new Promise((r) => mock.server.close(() => r()));
+    cleanup(); child.kill(); await mock.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -273,14 +248,14 @@ test('Ui_ProgressFramePaintsTheActivityLogLive', async () => {
     const frame = es()?.handlers?.progress;                // the shim records what the seam wired onto its instance
     assert.ok(frame, 'app.js never registered a progress handler on the EventSource');
 
-    frame({ data: JSON.stringify({ at: '2026-12-10T09:00:00.000Z', line: 'Fetching /api/alerts: page 40/130, 8000 row(s) so far.' }) });
-    assert.ok(els.activityLog.innerHTML.includes('page 40/130'), 'the progress line did not reach the Activity tab');
+    frame({ data: JSON.stringify({ at: '2026-12-10T09:00:00.000Z', line: 'Alerts: 8000 row(s) since 168h.' }) });
+    assert.ok(els.activityLog.innerHTML.includes('8000 row(s)'), 'the progress line did not reach the Activity tab');
     assert.equal(els.status.textContent, 'starting…', 'mid-cycle progress made the page look connected');
 
     frame({ data: JSON.stringify({ at: '2026-12-10T09:00:05.000Z', line: 'Cycle finished in 41.7 s.' }) });
     assert.ok(els.activityLog.innerHTML.includes('Cycle finished'), 'the newest progress line replaced the log instead of growing it');
   } finally {
-    cleanup(); child.kill(); mock.server.closeAllConnections?.(); await new Promise((r) => mock.server.close(() => r()));
+    cleanup(); child.kill(); await mock.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
