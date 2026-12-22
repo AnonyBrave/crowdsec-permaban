@@ -263,7 +263,9 @@ export class Pipeline {
     const progress = (line) => this.progress(line);
     let events = [];
     try {
-      const pulled = await this.source.fetchEvents({ alerts: this.since.alerts, decisions: this.since.decisions }, progress);
+      // Withhold the decisions watermark on a full/resync cycle: the source must re-read the whole listing, or the
+      // liveness sweep below would see only the new rows and falsely expire every other recent decision.
+      const pulled = await this.source.fetchEvents({ alerts: this.since.alerts, decisions: full ? null : this.since.decisions }, progress);
       if (!Array.isArray(pulled) && pulled?.watermarks) {   // incremental-capable source: remember what it covered
         const wa = pulled.watermarks.alerts;
         if (typeof wa === 'string' && Number.isFinite(Date.parse(wa))) this.since.alerts = wa;

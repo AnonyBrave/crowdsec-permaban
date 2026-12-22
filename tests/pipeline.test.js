@@ -758,4 +758,20 @@ test('ExternalBans_FullCycle_SkipsNotifications', async () => {
 
   assert.equal(notices.filter((n) => n.title === 'PermaBan — CrowdSec ban').length, 0, 'a full pull announces no external bans');
   fs.rmSync(dir, { recursive: true, force: true });
+});test('RunCycle_ResyncDue_PassesNullDecisionsWatermark_ForAFullReRead', async () => {
+  const dir = tempDir();
+  const store = EventStore.open(dir);
+  store.since.decisions = 50;                       // a watermark held from an earlier run
+  const s = settings();
+  const source = incrementalSource({ alerts: null, decisions: 200 });
+  const p = new Pipeline({ getSettings: () => s, store, source, log: () => {} });
+  store.setDecisionSync(new Date(Date.now() - 48 * 3600_000).toISOString());   // 48h old -> resync due -> full
+
+  await p.runCycle();
+
+  // A resync cycle must re-read the whole decision listing: passing the held watermark would make the liveness
+  // sweep below see only the NEW decisions and falsely expire every other recent one (the appendix-A bug).
+  assert.equal(source.sinceReceived[0].decisions, null, 'a resync cycle re-reads the full decision listing');
+  assert.equal(store.since.decisions, 200, 'the new max id is still adopted');
+  fs.rmSync(dir, { recursive: true, force: true });
 });
