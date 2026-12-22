@@ -160,7 +160,14 @@ export class CrowdSecSource {
       if (ts && (newest === null || ts > newest)) newest = ts;
     }
     const ids = [...nw, ...del].map((d) => Number(d?.id)).filter((n) => Number.isFinite(n));
-    const maxId = ids.length > 0 ? Math.max(...ids) : (full ? 0 : undefined);
+    // A loop, not `Math.max(...ids)`: a live full resync carries 100k+ decision ids (blocklist bans are permanent,
+    // the count only grows) and spreading them as call arguments overflows the call stack — the cycle died with
+    // "Maximum call stack size exceeded" on every resync.
+    let maxId;
+    if (ids.length > 0) {
+      maxId = ids[0];
+      for (const id of ids) if (id > maxId) maxId = id;
+    } else maxId = full ? 0 : undefined;
     return { items: [...alertItems, ...decItems], watermarks: { alerts: newest ?? undefined, decisions: maxId } };
   }
 

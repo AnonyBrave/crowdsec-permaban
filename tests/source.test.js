@@ -100,6 +100,20 @@ test('SourceFetchEvents_FirstRunFullResync_MapsBothStreamsAndWatermarks', async 
   } finally { m.close(); }
 });
 
+// A live deployment's full resync carries every decision the server holds — blocklist bans are permanent, so the
+// count grows without bound. The NAS instance died past 100k ids: `Math.max(...ids)` spreads one stack slot per
+// argument and overflows the call stack ("Maximum call stack size exceeded") — the watermark needs a loop.
+test('SourceFetchEvents_MassiveResync_ComputesTheWatermarkWithoutOverflowing', async () => {
+  const N = 200_000;
+  const active = Array.from({ length: N }, (_, i) => decision(i + 1, '10.9.0.1', '24h'));
+  const m = await mockLapi({ active, expired: [] });
+  try {
+    const pulled = await m.source.fetchEvents(undefined);
+    assert.equal(pulled.items.length, N, 'every row maps');
+    assert.equal(pulled.watermarks.decisions, N, 'the max id survives a 200k-row resync');
+  } finally { m.close(); }
+});
+
 test('SourceFetchEvents_DeltaPull_UsesServerCursor_AndHandlesGarbage', async () => {
   const m = await mockLapi({ active: [decision(500, '10.0.0.1', '875543h59m0s')], expired: [] });
   try {
