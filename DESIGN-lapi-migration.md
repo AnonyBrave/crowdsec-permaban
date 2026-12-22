@@ -230,12 +230,57 @@ Key findings:
 - `findActiveBans(ip)`: `GET /v1/decisions?value=<ip>` (bouncer key) → native rows, tiny response — pending filter probe.
 - `ban()`: `POST /v1/alerts` (machine token) — unchanged. `unban()`: `DELETE /v1/decisions/{id}` (machine token, idempotent on 500-doesn't-exist) — unchanged.
 
-### Open items (first steps on resume)
+### Open items — ALL RESOLVED (probe round 2, 2026-12-22, live + CrowdSec source `controllers/v1/decisions.go`)
 
-1. Probe decision object shape: `GET /v1/decisions?limit=2` (bouncer key) — fields? native expiry (`until`/`expiration`/`created_at`) or duration-only? (Determines expiresAt computation.)
-2. Probe list filters: `?value=<ip>` vs `?ip=<ip>` (which one the decisions filter honours) + unknown-param behaviour + pagination support.
-3. Probe incremental stream semantics: `last_id=<max-500>` — `new` ordering, `deleted` across polls, whether the client tracks its own max id.
-4. Then: rewrite §5-§7 of this doc to the bouncer architecture; TDD implementation (source.test.js → LAPI+bouncer mocks; 137-test baseline); TEST-NET-3 write round-trip; compose env swap; deploy.
+1. **Decision object shape** ✅ — `{id, duration, origin, scenario, scope, type, value}` + `uuid` on some rows.
+   **CRITICAL FINDING**: `duration` is the **REMAINING time**, not the original duration — source:
+   `FormatDecisions` computes `dbDecision.Until.Sub(time.Now())` and formats via Go `Duration.String()`.
+   Verified live: startup `deleted` sample has `"duration":"-152h55m30s"` (negative = expired); active
+   100y bans show `~874433h` (876000h minus elapsed). ⇒ **`expiresAt = now + parseDuration(duration)` is exact**
+   — no created_at approximation needed anywhere. `format.js` parseDurationHours must handle a leading `-`
+   (negative → already expired). Note the asymmetry: **write** side (ban payload) uses the full duration
+   (`876000h`); **read** side returns what's left.
+2. **List filters** ✅ — `?value=<ip>` honoured (2 ms, 3 rows for the noisy IP); `?ip=<ip>` also honoured
+   (slower, 353 ms — use `value`); `id_gt=<n>` **honoured** (stateless id-cursor polling possible on the list
+   endpoint too); `limit` + `offset` honoured; `scope`/`scenario`/`type`/`page`/`sort`/unknown params
+   **silently ignored** (full 303k-row / 42 MB list returned — never rely on them; filter client-side).
+   List returns **active decisions only** (the 3 rows for 185.177.72.68 are all currently active; expired
+   short bans from 12/19-21 are absent) → `findActiveBans` via `?value=` is safe.
+3. **Stream semantics** ✅ — **`last_id` query param is IGNORED**; the cursor is **server-side per bouncer**
+   (`bouncerInfo.StreamCursor`, advanced by `UpdateBouncerStreamPull` after each successful pull). Verified:
+   plain pull #1 → 9 new (delta since previous pull), pull #2 immediately after → empty (26 bytes, 3 ms).
+   `?startup=true` → cursor reset to 0 → full resync: 53.6 MB / 5.3 s, `new`=287 525 (ids 20 627 152..32 658 707),
+   `deleted`=115 (all currently expired; on startup the expired query has no "since" bound).
+   Non-startup pulls: `deleted` = expired **since the bouncer's last pull** (time-keyed) → gap-tolerant across
+   downtime (id-cursor covers creations, time-window covers expirations). `new` = **active** decisions with
+   id > cursor (paginated internally, `DecisionsStreamPageSize`). Default filter `scopes=ip,range` (CIDR covered).
+   Server may 503 under concurrency limit (`max_concurrent_requests` + queue wait) → retryable cycle error.
+   `HEAD /v1/decisions/stream` → 200 in 2 ms **without advancing the cursor** (cheap liveness probe option).
+
+### Revised sync contract (replaces §6/§7 decision-derivation details)
+
+- **Incremental cycle**: `GET /v1/decisions/stream` (bouncer key, no params) → upsert `new` rows
+  (`expiresAt = now + duration`), mark `deleted` ids expired (native liveness — primary path).
+- **Cold start / 24h resync**: `GET /v1/decisions/stream?startup=true` → full active set (+ expired set,
+  ignored or used to pre-mark). One-time 53.6 MB acceptable; daily resync makes it a safety net.
+- **Drift risk**: server cursor advances even if PermaBan crashes before persisting. Mitigations: boot with
+  empty decision store → `startup=true`; daily `startup=true` bounds drift; client-side self-expiry
+  (`expiresAt ≤ now`) cleans stale rows even if a `deleted` event is missed.
+- **findActiveBans(ip)**: `GET /v1/decisions?value=<ip>` (bouncer key) → active-only rows, exact remaining
+  duration → `expired = duration ≤ 0` (defensive); keep 5000-row cap → `null` (pipeline fallback).
+- **testConnection()**: machine login (UA exactly one `/`) + `GET /v1/heartbeat` + bouncer `GET /v1/decisions?limit=1`
+  (3 ms) — both credentials checked in one call.
+- **unban()**: `DELETE /v1/decisions/{id}` (machine token) → 200 `{nb_deleted}`; 500 "doesn't exist" = idempotent success.
+- The Web-UI-era decisions watermark (`since.decisions`) and the `markInvisibleDecisionsExpired` sweep as primary
+  path are **retired**: the stream's `deleted` is the primary liveness signal; the 24h `startup=true` resync is
+  the safety net. The `a16e232` fix stays harmless.
+
+### Next steps
+
+1. Rewrite §5-§7 of this doc to match the revised contract above (this update supersedes their details).
+2. TDD implementation: `source.test.js` → LAPI + bouncer mocks (login/UA/re-login, stream delta + startup,
+   value-filter findActiveBans, negative-duration parsing, ban payload, unban idempotency); 137-test baseline.
+3. TEST-NET-3 write round-trip (authorized), compose env swap, README, deploy via Dockge.
 
 ### Credentials location (NOT in this repo)
 
