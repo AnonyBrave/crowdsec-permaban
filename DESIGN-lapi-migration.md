@@ -284,4 +284,6 @@ Key findings:
 
 ### Credentials location (NOT in this repo)
 
-Bouncer key + machine password + SSH key path: `C:\Users\AnonyBrave\permaban-deploy-credentials.txt` (local only — delete after wiring the compose env on Dockge).
+Bouncer key + machine password are typed once in the settings page, then stored encrypted (AES-256-GCM) as
+`credentials.enc` + `key.bin` in the app's data dir (the `/data` bind mount) — never in `settings.json`, never in this
+repo. The throwaway local notes file used while wiring the compose env on Dockge has been deleted.
