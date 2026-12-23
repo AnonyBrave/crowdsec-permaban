@@ -16,10 +16,6 @@ const SNAPSHOT_BANNED_ROWS = 2000;
 
 const FULL_SYNC_HOURS = 24;
 
-/// More external bans than this in a single incremental cycle go out as one grouped chunked alert instead of one
-/// message per ban, so a bulk CrowdSec decision (or a misconfigured scenario) never floods the channel.
-const EXTERNAL_BAN_GROUP_THRESHOLD = 20;
-
 // Blocklist bans go out in chunks of this many IPs per POST: the prod probe (2026-02) measured ~20 ms/decision
 // inside a batch of 30 vs ~50-75 ms per single-IP POST, so batching keeps a cap-sized drain at a few seconds;
 // 100 also keeps a failed chunk's retry small.
@@ -290,6 +286,21 @@ export class Pipeline {
     }
   }
 
+  /// Storm summary threshold (`notifyStormThreshold`, default 20, floor 1 — 0 would summarize even one line):
+  /// a stream with MORE than this many lines in one cycle collapses into a single alert instead of fanning out.
+  stormThreshold() {
+    const raw = Number(this.getSettings().notifyStormThreshold);
+    return Number.isFinite(raw) ? Math.max(1, Math.floor(raw)) : 20;
+  }
+
+  /// The storm alert: count + first IPs + pointer to the app. The full list stays in the activity log and the
+  /// tabs — a 177-ban cycle used to fan out into chunks of 30 back-to-back and trip Discord's rate limit.
+  async notifyStorm(title, count, ips) {
+    const top = ips.slice(0, 3);
+    const rest = count - top.length;
+    await this.notify(title, `🌩 storm: ${count} bans this cycle — top: ${top.join(', ')}${rest > 0 ? ` (+${rest} more)` : ''} — full details in the PermaBan tab`);
+  }
+
   /// Webhook dedup gate: one alert per (kind, ip) per cooldown window (`notifyDedupHours`, default 6, 0 = off).
   /// The memo lives in the store, so a restart resumes it. `send` says whether the line may go out now;
   /// `suppressed` counts the repeats the memo swallowed since the last alert that went out (summarized on this
@@ -393,6 +404,7 @@ export class Pipeline {
     const newlyNotified = [];
     const failureMessages = [];
     const autoBanMessages = [];   // rule auto-bans only — imported-list bans never join the webhook alert
+    const autoBanIps = [];        // same order as the messages — the storm summary headlines the first few
     let issuedCount = 0;          // rule bans issued this cycle, webhook suppression or not
 
     // Scenarios this app issues bans under — its own recidivist scenario plus every configured list's. The pre-POST
@@ -437,6 +449,7 @@ export class Pipeline {
               // The Discord marker: 🔴 permanent ban (90 days+), 🟠 shorter CrowdSec ban.
               const note = gate.suppressed > 0 ? ` — ${gate.suppressed} repeats deduped in the last ${gate.hours}h` : '';
               autoBanMessages.push(`${banEmoji(s.permanentDuration)} ${c.ip} — ${decision.reason} (${formatDuration(s.permanentDuration)})${note}`);
+              autoBanIps.push(c.ip);
               if (gate.hours > 0) this.store.notifyMemoSet('issued', c.ip, { at: new Date().toISOString(), suppressed: 0 });
             } else {
               this.store.notifyMemoSet('issued', c.ip, { at: gate.at, suppressed: gate.suppressed + 1 });
@@ -471,8 +484,12 @@ export class Pipeline {
     } else {
       if (newlyNotified.length > 0) this.store.markNotified(newlyNotified.map((c) => c.ip));
 
-      if (autoBanMessages.length > 0)
-        await this.notifyChunked('PermaBan — auto-ban issued', autoBanMessages);
+      if (autoBanMessages.length > 0) {
+        if (autoBanMessages.length > this.stormThreshold())
+          await this.notifyStorm('PermaBan — auto-ban issued', autoBanMessages.length, autoBanIps);
+        else
+          await this.notifyChunked('PermaBan — auto-ban issued', autoBanMessages);
+      }
 
       if (failureMessages.length > 0)
         await this.notifyChunked('PermaBan — auto-ban failed', failureMessages);
@@ -491,8 +508,8 @@ export class Pipeline {
       // External bans: decisions CrowdSec (or a human) created that PermaBan did not issue — the app's own
       // scenarios are excluded. Announced on incremental cycles only: a full resync re-reads everything, and
       // announcing every stored ban would bury the channel. Expired rows never announce — a delta pull delivers
-      // bans that lapsed since the last one, and a lapse is not a new ban. One message per ban, or a single
-      // grouped alert past EXTERNAL_BAN_GROUP_THRESHOLD. The notify seam already logs a failing webhook, so a dead
+      // bans that lapsed since the last one, and a lapse is not a new ban. One message per ban up to the storm
+      // threshold, one summary alert past it. The notify seam already logs a failing webhook, so a dead
       // notifier never stalls a cycle.
       if (!full) {
         const external = events.filter((e) => e.kind === 'decision' && e.decisionType === 'ban'
@@ -502,10 +519,10 @@ export class Pipeline {
           for (const d of external) this.log(`EXTERNAL BAN ${d.ip} — ${d.scenario || '(no scenario)'} (${formatDuration(d.duration) || '?'})`);
           const title = 'PermaBan — CrowdSec ban';
           if (lines.length === 1) await this.notify(title, lines[0]);
-          else if (lines.length <= EXTERNAL_BAN_GROUP_THRESHOLD)
-            for (const l of lines) await this.notify(title, l);
+          else if (lines.length > this.stormThreshold())
+            await this.notifyStorm(title, lines.length, external.map((d) => d.ip));
           else
-            await this.notifyChunked(title, [`${lines.length} new bans:`, ...lines]);
+            for (const l of lines) await this.notify(title, l);
         }
       }
     }

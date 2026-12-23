@@ -798,16 +798,67 @@ test('ExternalBans_IncrementalCycle_OneNotifyPerBan_OwnScenarioExcluded', async 
   fs.rmSync(h.dir, { recursive: true, force: true });
 });
 
-test('ExternalBans_Flood_GroupedIntoOneChunkedAlert', async () => {
+test('ExternalBans_Flood_CollapsesIntoOneStormSummary', async () => {
   const rows = Array.from({ length: 25 }, (_, i) => extBan(300 + i, `9.9.8.${i}`, 'crowdsecurity/ssh-bf', '4h', 'FR'));
   const h = incrementalPipeline(rows, { alerts: null, decisions: 999 });
 
   await h.pipeline.runCycle();
 
   const bans = h.notices.filter((n) => n.title === 'PermaBan — CrowdSec ban');
-  assert.equal(bans.length, 1, '>20 external bans go out as one grouped alert, not 25 messages');
-  assert.ok(bans[0].body.startsWith('25 new bans:'), 'the grouped body carries the count header');
-  assert.ok(bans[0].body.includes('9.9.8.24'), 'every ban is listed in the group');
+  assert.equal(bans.length, 1, '>20 external bans collapse into one summary, not 25 messages or a chunked list');
+  assert.ok(bans[0].body.startsWith('🌩 storm: 25 bans'), `the summary carries the count, got ${bans[0].body}`);
+  assert.ok(bans[0].body.includes('9.9.8.0, 9.9.8.1, 9.9.8.2'), 'the first three IPs headline the summary');
+  assert.ok(bans[0].body.includes('(+22 more)'), 'the rest is counted, not listed');
+  assert.ok(!bans[0].body.includes('9.9.8.24'), 'the full list stays out of the channel');
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+// A storm of foreign recidivists: n distinct IPs, each three expired bans + 50 events → n candidates, all auto-banned
+// in one cycle. Distinct ids per IP so the store does not dedupe the events into one.
+const stormSeeds = (n) => Array.from({ length: n }, (_, i) => {
+  const ip = `1.2.3.${i + 1}`;
+  return [
+    alert(1000 + i, ip, 50, 'ssh-bf', '2026-11-05T09:00:00.000Z', 'US'),
+    banDecision(2000 + i * 3, ip, '2026-11-03T09:00:00.000Z', { expired: true }),
+    banDecision(2001 + i * 3, ip, '2026-11-02T09:00:00.000Z', { expired: true }),
+    banDecision(2002 + i * 3, ip, '2026-11-01T09:00:00.000Z', { expired: true }),
+  ];
+}).flat();
+
+test('AutoBanStorm_CollapsesIntoOneStormSummary', async () => {
+  const h = harness(stormSeeds(25), { initialized: true });
+
+  await h.pipeline.runCycle();
+
+  assert.equal(h.source.calls.length, 25, 'all 25 recidivists are banned');
+  const issued = h.notices.filter((n) => n.startsWith('PermaBan — auto-ban issued'));
+  assert.equal(issued.length, 1, '>20 auto-bans collapse into one summary, not a chunked list');
+  assert.ok(issued[0].includes('🌩 storm: 25 bans'), `the summary carries the count, got ${issued[0]}`);
+  assert.ok(issued[0].includes('1.2.3.1, 1.2.3.2, 1.2.3.3'), 'the first three IPs headline the summary');
+  assert.ok(issued[0].includes('(+22 more)'), 'the rest is counted, not listed');
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('AutoBanStorm_AtTheThreshold_KeepsTheNormalAlert', async () => {
+  const h = harness(stormSeeds(20), { initialized: true });
+
+  await h.pipeline.runCycle();
+
+  const issued = h.notices.filter((n) => n.startsWith('PermaBan — auto-ban issued'));
+  assert.equal(issued.length, 1, '20 bans fit one chunked message');
+  assert.ok(!issued[0].includes('🌩'), 'exactly at the threshold is not a storm');
+  assert.ok(issued[0].includes('1.2.3.20'), 'the full list of 20 goes out');
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('StormThreshold_IsConfigurable', async () => {
+  const h = harness(stormSeeds(6), { initialized: true, notifyStormThreshold: 5 });
+
+  await h.pipeline.runCycle();
+
+  const issued = h.notices.filter((n) => n.startsWith('PermaBan — auto-ban issued'));
+  assert.equal(issued.length, 1);
+  assert.ok(issued[0].includes('🌩 storm: 6 bans'), `a lowered threshold summarizes 6 bans, got ${issued[0]}`);
   fs.rmSync(h.dir, { recursive: true, force: true });
 });
 

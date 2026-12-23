@@ -25,6 +25,7 @@ export const DEFAULT_SETTINGS = {
   notifyWebhookUrl: '',           // webhook POST for auto-ban / candidate alerts (ntfy topic, Discord webhook, Slack…)
   notifyFormat: 'text',          // text = plain body + Title header; json = {"title","message"}; discord = {"content"} payloads, split to fit Discord's limit
   notifyDedupHours: 6,           // webhook alert dedup: one alert per IP per window (0 = off); swallowed repeats are counted and summarized on the next alert
+  notifyStormThreshold: 20,      // storm summary: a stream with MORE lines than this in one cycle sends one summary alert (count + first IPs + app pointer) instead of the full list
 
   // Imported lists: every enabled row permanent-bans its IPs with **its own** duration settings, `banScenario`, and prefix, is refreshed on its
   // own `refreshMinutes` schedule, and drives unban for the IPs it issued. The removal window measures from the first successful refresh that found
