@@ -21,22 +21,25 @@ import { parseDurationHours, goDurationFromMs } from './format.js';
 export class SourceAuthException extends Error {}
 export class SourceException extends Error {}
 
-// 3 minutes, measured live: the first-run 7-day alerts backfill (limit=0 over 168 h) took 86.5 s on a busy
-// instance — 10 MB of alerts — and every cycle aborted at the old 60 s, so the watermark never advanced and the
-// same backfill re-queried forever ("The operation was aborted due to timeout", every cycle). Deltas are ~1.5 MB;
-// only the one-time backfill is heavy, and it must be allowed to finish.
-const TIMEOUT_MS = 180_000;
+// 10 minutes, measured live: the ceiling must fit the worst single query, not the typical one. Recent windows are
+// cheap (6 h = 7.5-40 s), but the Dec 22 spam era runs ~84 alerts/min: a 4 h backlog slice measured 20 118 rows /
+// 12.5 MB / 187 s, so the 6 h chunk the catch-up fetches needs ~280 s — and the old 180 s ceiling aborted exactly
+// those chunks (every cycle failed for 24 h+, the watermark never moved: the death spiral). The first-run 7-day
+// backfill (~10 MB) and the 57 MB decisions resync ride the same ceiling. A truly hung LAPI now blocks a cycle for
+// at most 10 min instead of spiraling: the pipeline's busy-join keeps ticks from piling up.
+const TIMEOUT_MS = 600_000;
 // The alerts watermark is pushed back this much before querying: the API compares with `>=`, so the overlap
 // re-covers same-second stamps, and duplicate rows dedup in the store. It must stay well under
 // MAX_ALERTS_WINDOW_MS — the chunked catch-up advances the watermark by (MAX − OVERLAP) per cycle, so an
-// overlap wider than the cap would move it backwards. 2 h keeps the steady-state window ~2 h (measured ~15 s
-// vs the 180 s timeout); the price is that an alert's events_count stops refreshing after 2 h instead of 24 h —
+// overlap wider than the cap would move it backwards. 2 h keeps the steady-state window ~2 h (a few seconds
+// vs the 600 s ceiling); the price is that an alert's events_count stops refreshing after 2 h instead of 24 h —
 // new alerts keep accruing, so only slow-drip growth on older alerts is undercounted.
 const OVERLAP_MS = 2 * 3600 * 1000;
 // One alerts query may never span more than this. LAPI serializes the whole window in one answer (no pagination,
-// `limit=0`) and on a loaded box the cost scales superlinearly with rows: 6 h measured 28.7 s (5 027 rows),
-// 12 h blew the timeout, 24 h (~36 MB) never finished — the Dec 22 incident's death spiral. The cap keeps every
-// query ~6× inside the timeout; a wider backlog is tiled by fetchEvents with `until` instead.
+// `limit=0`) and the cost scales with rows: recent 6 h = 7.5-40 s (1-5 k rows), but the Dec 22 spam era runs
+// ~84 rows/min — a 4 h slice of it measured 20 118 rows / 12.5 MB / 187 s, so a 6 h backlog slice needs ~280 s.
+// The cap keeps chunks inside TIMEOUT_MS (10 min) with ~2× margin; a wider backlog is tiled by fetchEvents with
+// `until` instead. (12 h+ of backlog-era rows would breach even that — the tiling exists precisely to avoid them.)
 const MAX_ALERTS_WINDOW_MS = 6 * 3600 * 1000;
 const FIRST_RUN_SINCE = '168h';        // parity with the Web UI era's 7-day cache
 const MAX_BAN_ROWS = 5000;             // findActiveBans sanity cap: above it the answer is "unknown", never a wrong "no"
