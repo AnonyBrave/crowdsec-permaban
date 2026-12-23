@@ -7,7 +7,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { postNotification, planMessages, detectProvider, NOTIFY_CHUNK_LINES } from '../core/notify.js';
+import { postNotification, planMessages, detectProvider, maskWebhookUrl, NOTIFY_CHUNK_LINES } from '../core/notify.js';
 import { EventStore } from '../core/store.js';
 import { Pipeline } from '../core/pipeline.js';
 
@@ -19,7 +19,7 @@ function mockWebhook() {
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       hits.push({ method: req.method, url: req.url, title: req.headers.title, 'content-type': req.headers['content-type'], body: Buffer.concat(chunks).toString('utf8') });
-      res.writeHead(req.url === '/ok' ? 200 : 404, { 'content-type': 'application/json', connection: 'close' });   // end the socket so nothing keeps the process alive
+      res.writeHead(req.url === '/ok' ? 200 : req.url.startsWith('/api/webhooks/') ? 429 : 404, { 'content-type': 'application/json', connection: 'close' });   // /api/webhooks/* answers 429 so rate-limit masking can be tested
       res.end('{}');
     });
   });
@@ -200,4 +200,26 @@ test('Pipeline_FailingNotifierBecomesAnActivityLineNotACycleCrash', async () => 
   await p.notify('PermaBan — auto-ban issued', 'x');           // resolves, never throws
   assert.equal(logs.length, 1);
   assert.match(logs[0], /^NOTIFY FAILED PermaBan — auto-ban issued: webhook .* HTTP 500$/);
+});
+
+test('MaskWebhookUrl_KeepsHostAndIdButMasksTheDiscordToken', () => {
+  const masked = maskWebhookUrl('https://discord.com/api/webhooks/1570559031003848838/B2PeQeGTN8MgcZQyVWTbCkTWbQPf9uz3alcefB6wcM1vk7Mdi7Lbq7aTL0GtW0HWhmH1');
+  assert.equal(masked, 'discord.com/api/webhooks/1570559031003848838/…');
+  assert.ok(!masked.includes('B2PeQeGTN8'), 'the token must never appear');
+});
+
+test('MaskWebhookUrl_PassesThroughOtherUrlsAndHandlesGarbage', () => {
+  assert.equal(maskWebhookUrl('https://ntfy.sh/mytopic'), 'ntfy.sh/mytopic');
+  assert.equal(maskWebhookUrl('not a url'), '(unparseable webhook url)');
+});
+
+test('PostNotification_RateLimitedErrorMasksTheWebhookToken', async () => {
+  const w = await mockWebhook();
+  const secretUrl = w.url('/api/webhooks/1570559031003848838/SUPERSECRETtoken123');
+  const err = await postNotification(secretUrl, 'T', 'B', 'discord').then(() => null, (e) => e);
+  assert.ok(err instanceof Error, 'a 429 must throw');
+  assert.match(err.message, /HTTP 429/);
+  assert.ok(!err.message.includes('SUPERSECRETtoken123'), 'the token must not leak into the activity line');
+  assert.ok(err.message.includes('1570559031003848838'), 'the webhook id stays for diagnosis');
+  w.close();
 });

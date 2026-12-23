@@ -127,7 +127,7 @@ async function postJson(target, payload, timeoutMs) {
     signal: AbortSignal.timeout(timeoutMs),
   });
   // Discord answers a successful webhook with 204 and an empty body; any other non-ok status is a real rejection.
-  if (!resp.ok) throw new Error(`webhook ${target} answered HTTP ${resp.status}`);
+  if (!resp.ok) throw new Error(`webhook ${maskWebhookUrl(target)} answered HTTP ${resp.status}`);
   return { status: resp.status };
 }
 
@@ -138,7 +138,7 @@ async function postText(target, payload, json, headerTitle, timeoutMs) {
     body: payload,
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!resp.ok) throw new Error(`webhook ${target} answered HTTP ${resp.status}`);
+  if (!resp.ok) throw new Error(`webhook ${maskWebhookUrl(target)} answered HTTP ${resp.status}`);
   return { status: resp.status };
 }
 
@@ -147,3 +147,22 @@ async function postText(target, payload, json, headerTitle, timeoutMs) {
 const asciiHeader = (s) => String(s ?? '')
   .replace(/[\u2013\u2014]/g, '-').replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"')
   .replace(/[^\x20-\x7E]/g, '');
+
+/// The webhook URL carries its token in the path — a bare `webhook <url> answered HTTP …` in the activity log hands
+/// anyone on the LAN a working credential (the activity array is served unauthenticated by /api/state). Error messages
+/// therefore quote the host and the webhook id, never the token: `discord.com/api/webhooks/<id>/…` keeps the line
+/// diagnosable — which webhook, which failure — without the secret. The full URL stays in the Settings UI.
+export function maskWebhookUrl(url) {
+  try {
+    const u = new URL(String(url ?? '').trim());
+    const segments = u.pathname.split('/').filter(Boolean);
+    // Discord-shaped: /api/webhooks/<id>/<token> — the id identifies the webhook, the token is the secret.
+    if (segments.length >= 4 && segments[0] === 'api' && segments[1] === 'webhooks') {
+      segments[3] = '…';
+      return `${u.host}/${segments.join('/')}`;
+    }
+    return `${u.host}${u.pathname}`;
+  } catch {
+    return '(unparseable webhook url)';
+  }
+}
