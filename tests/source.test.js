@@ -67,6 +67,7 @@ test('SourceFetchEvents_FirstRunFullResync_MapsBothStreamsAndWatermarks', async 
     assert.equal(alertsHit.query.get('limit'), '0');
     assert.equal(alertsHit.query.get('simulated'), 'false');
     assert.equal(alertsHit.query.get('include_capi'), 'false');
+    assert.equal(alertsHit.query.get('until'), null, 'the first run does not slice — the 7-day default stands');
     const streamHit = m.hits.find((h) => h.url.startsWith('/v1/decisions/stream'));
     assert.equal(streamHit.query.get('startup'), 'true');
 
@@ -149,27 +150,54 @@ test('SourceFetchEvents_DeltaPull_UsesServerCursor_AndHandlesGarbage', async () 
   } finally { m.close(); }
 });
 
-test('SourceFetchEvents_AlertsSinceIsAGoDurationPushedBackOneDay', async () => {
-  const wm = isoHoursFromNow(-72);                                   // watermark 3 days old
-  const inside = alert(21, isoHoursFromNow(-84));                    // wm − 12 h → inside the pushed-back window
-  const outside = alert(22, isoHoursFromNow(-240));                  // 10 days old → outside every window here
-  const m = await mockLapi({ alerts: [inside, outside] });
+test('SourceFetchEvents_StaleWatermark_SlicesTheBacklogWithUntil', async () => {
+  const wm = isoHoursFromNow(-26);                                   // watermark 26 h old → a backlog wider than one capped window
+  const inChunk = alert(21, isoHoursFromNow(-24));                   // wm + 2 h → inside [wm − 2 h, wm + 4 h]
+  const older = alert(22, isoHoursFromNow(-80));                     // before the chunk start → a later cycle tiles it
+  const fresher = alert(23, isoHoursFromNow(-1));                    // past the chunk end → the next cycle, once the watermark advances
+  const far = alert(24, isoHoursFromNow(-240));                      // 10 days old → outside every window here
+  const m = await mockLapi({ alerts: [inChunk, older, fresher, far] });
   try {
-    const pulled = await m.source.fetchEvents({ alerts: wm, decisions: 5 });
+    const lines = [];
+    const pulled = await m.source.fetchEvents({ alerts: wm, decisions: 5 }, (l) => lines.push(l));
     const hit = m.hits.find((h) => h.url.startsWith('/v1/alerts?'));
     const since = hit.query.get('since');
     assert.match(since, /^\d+h\d+m\d+s$/, 'Go duration spelling, never an ISO stamp');
-    // D = now − (wm − 24 h overlap) = 72 h + 24 h = 96 h (± the seconds the test took to run).
+    // D = now − (wm − 2 h overlap) = 26 h + 2 h = 28 h (± the seconds the test took to run).
     const hours = parseDurationHours(since);
-    assert.ok(hours > 95.9 && hours < 96.1, `since ≈ 96h, got ${since}`);
-    assert.deepEqual(pulled.items.filter((e) => e.kind === 'alert').map((e) => e.id), [21]);
-    assert.equal(pulled.watermarks.alerts, inside.created_at);
+    assert.ok(hours > 27.9 && hours < 28.1, `since ≈ 28h, got ${since}`);
+    // The slice is capped at 6 h: until = D − 6 h ≈ 22 h, so the query covers [wm − 2 h, wm + 4 h] — the first
+    // tile of the backlog. The next cycle's watermark starts 4 h later; the 2 h overlap re-covers every seam.
+    const until = hit.query.get('until');
+    const untilHours = parseDurationHours(until);
+    assert.ok(untilHours !== null && untilHours > 21.9 && untilHours < 22.1, `until ≈ 22h, got ${until}`);
+    assert.deepEqual(pulled.items.filter((e) => e.kind === 'alert').map((e) => e.id), [21], 'only the chunk slice arrives');
+    assert.equal(pulled.watermarks.alerts, inChunk.created_at);
+    assert.ok(lines.some((l) => /^Catch-up chunk .*: ~22h of backlog remaining\.$/.test(l)),
+      `the slice announces itself in the progress log, got ${JSON.stringify(lines)}`);
 
-    // Garbage stamp → the 7-day parity default, not a crash and not an ISO query.
+    // Garbage stamp → the 7-day parity default, not a crash, not an ISO query, and no slicing.
     m.hits.length = 0;
     const garbage = await m.source.fetchEvents({ alerts: 'not-a-date', decisions: 5 });
-    assert.equal(m.hits.find((h) => h.url.startsWith('/v1/alerts?')).query.get('since'), '168h');
-    assert.equal(garbage.watermarks.alerts, inside.created_at, 'the 10-day-old alert stays outside the 7-day window');
+    const gHit = m.hits.find((h) => h.url.startsWith('/v1/alerts?'));
+    assert.equal(gHit.query.get('since'), '168h');
+    assert.equal(gHit.query.get('until'), null);
+    assert.equal(garbage.watermarks.alerts, fresher.created_at, 'the 7-day window covers every fixture alert');
+  } finally { m.close(); }
+});
+
+test('SourceFetchEvents_FreshWatermark_UsesTheSmallOverlapWithoutUntil', async () => {
+  const wm = isoHoursFromNow(-0.5);                                  // 30 min old → desired = 30 m + 2 h overlap = 2.5 h ≤ 6 h cap
+  const m = await mockLapi({ alerts: [alert(31, isoHoursFromNow(-0.2))] });
+  try {
+    const lines = [];
+    const pulled = await m.source.fetchEvents({ alerts: wm, decisions: 5 }, (l) => lines.push(l));
+    const hit = m.hits.find((h) => h.url.startsWith('/v1/alerts?'));
+    const hours = parseDurationHours(hit.query.get('since'));
+    assert.ok(hours !== null && hours > 2.4 && hours < 2.6, `since ≈ 2.5h (2h overlap + the 30m-old watermark), got ${hit.query.get('since')}`);
+    assert.equal(hit.query.get('until'), null, 'no backlog → no slice');
+    assert.ok(!lines.some((l) => /Catch-up/.test(l)), 'no catch-up line in normal mode');
+    assert.deepEqual(pulled.items.filter((e) => e.kind === 'alert').map((e) => e.id), [31]);
   } finally { m.close(); }
 });
 

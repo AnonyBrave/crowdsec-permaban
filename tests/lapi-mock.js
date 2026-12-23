@@ -57,12 +57,19 @@ export async function mockLapi({ alerts = [], active = [], expired = [], bouncer
       }
       if (p === '/v1/alerts' && req.method === 'GET') {
         if (!machineOk) return json(401, { message: 'unauthorized' });
-        // `since` accepts Go durations only — an ISO stamp answers 500 on the real server.
+        // `since` accepts Go durations only — an ISO stamp answers 500 on the real server. `until` (verified live
+        // on v1.8.3 — an ISO or bare-number stamp answers 500 there too) is the same spelling and caps the window
+        // from above: the query covers [now − since, now − until]. Inclusive end — the real server's boundary
+        // spelling is unverified, and it does not matter: callers re-cover every seam with an overlap.
         const since = u.searchParams.get('since');
         const hours = since === null ? null : parseDurationHours(since);
         if (since !== null && hours === null) return json(500, { message: 'invalid since' });
         const cutoff = hours === null ? 0 : Date.now() - hours * 3600000;
-        const rows = alerts.filter((a) => Date.parse(a.created_at) >= cutoff);
+        const until = u.searchParams.get('until');
+        const untilHours = until === null ? null : parseDurationHours(until);
+        if (until !== null && untilHours === null) return json(500, { message: 'invalid until' });
+        const upperCutoff = untilHours === null ? Infinity : Date.now() - untilHours * 3600000;
+        const rows = alerts.filter((a) => { const t = Date.parse(a.created_at); return t >= cutoff && t <= upperCutoff; });
         return json(200, rows.length ? rows : null);   // the real LAPI answers an empty list with null
       }
       if (p === '/v1/alerts' && req.method === 'POST') {

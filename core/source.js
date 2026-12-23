@@ -5,7 +5,9 @@
 //
 // Sync shape, verified live against CrowdSec 6.x:
 //   • alerts  — GET /v1/alerts?since=<Go duration>&limit=0&simulated=false&include_capi=false answers the whole
-//     window at once (no pagination). `since` is a Go duration, never an ISO stamp. An empty list answers null.
+//     window at once (no pagination). `since` is a Go duration, never an ISO stamp. An optional `until` (same
+//     Go-duration spelling, verified live on v1.8.3) caps the window from above — fetchEvents tiles a backlog
+//     wider than MAX_ALERTS_WINDOW_MS with it. An empty list answers null.
 //   • decisions — GET /v1/decisions/stream keeps its cursor server-side, per bouncer: a plain pull is the delta
 //     since the last successful one, `?startup=true` resyncs everything. Rows carry the REMAINING time in
 //     `duration` (negative once past expiry) and no creation stamp — expiresAt is computed from the remainder,
@@ -24,7 +26,18 @@ export class SourceException extends Error {}
 // same backfill re-queried forever ("The operation was aborted due to timeout", every cycle). Deltas are ~1.5 MB;
 // only the one-time backfill is heavy, and it must be allowed to finish.
 const TIMEOUT_MS = 180_000;
-const OVERLAP_MS = 24 * 3600 * 1000;   // the alerts watermark is pushed back one day: duplicate rows dedup, gaps never open
+// The alerts watermark is pushed back this much before querying: the API compares with `>=`, so the overlap
+// re-covers same-second stamps, and duplicate rows dedup in the store. It must stay well under
+// MAX_ALERTS_WINDOW_MS — the chunked catch-up advances the watermark by (MAX − OVERLAP) per cycle, so an
+// overlap wider than the cap would move it backwards. 2 h keeps the steady-state window ~2 h (measured ~15 s
+// vs the 180 s timeout); the price is that an alert's events_count stops refreshing after 2 h instead of 24 h —
+// new alerts keep accruing, so only slow-drip growth on older alerts is undercounted.
+const OVERLAP_MS = 2 * 3600 * 1000;
+// One alerts query may never span more than this. LAPI serializes the whole window in one answer (no pagination,
+// `limit=0`) and on a loaded box the cost scales superlinearly with rows: 6 h measured 28.7 s (5 027 rows),
+// 12 h blew the timeout, 24 h (~36 MB) never finished — the Dec 22 incident's death spiral. The cap keeps every
+// query ~6× inside the timeout; a wider backlog is tiled by fetchEvents with `until` instead.
+const MAX_ALERTS_WINDOW_MS = 6 * 3600 * 1000;
 const FIRST_RUN_SINCE = '168h';        // parity with the Web UI era's 7-day cache
 const MAX_BAN_ROWS = 5000;             // findActiveBans sanity cap: above it the answer is "unknown", never a wrong "no"
 
@@ -126,13 +139,38 @@ export class CrowdSecSource {
   /// untouched — history is never advanced past data we did not receive. `progress(line)` is the seam that lets
   /// a browser watching SSE see the import advance instead of waiting through one silent snapshot.
   async fetchEvents(since, progress) {
-    // ── alerts: machine token. The stamp is the newest `created_at` already held, pushed back one day: the API
-    // compares with `>=`, so a stamp set exactly at that row would skip same-second alerts on the next poll. The
-    // overlap costs duplicate rows that `store.upsertEvents` dedups. The window travels as a Go duration —
-    // LAPI answers 500 to anything else.
+    // ── alerts: machine token. The stamp is the newest `created_at` already held, pushed back by the overlap:
+    // the API compares with `>=`, so a stamp set exactly at that row would skip same-second alerts on the next
+    // poll. The overlap costs duplicate rows that `store.upsertEvents` dedups. The window travels as a Go
+    // duration — LAPI answers 500 to anything else.
     const parsed = Number.isFinite(Date.parse(since?.alerts ?? '')) ? Date.parse(since.alerts) : null;
-    const sinceParam = parsed === null ? FIRST_RUN_SINCE : goDurationFromMs(Math.max(1000, Date.now() - (parsed - OVERLAP_MS)));
-    const ar = await this.machineRequest('GET', `/v1/alerts?since=${encodeURIComponent(sinceParam)}&limit=0&simulated=false&include_capi=false`);
+    let sinceParam;
+    let untilParam = null;
+    let catchUpFromMs = 0;
+    let catchUpToMs = 0;
+    let catchUpRemainingMs = 0;
+    if (parsed === null) {
+      sinceParam = FIRST_RUN_SINCE;                     // fresh baseline: the 7-day default, never sliced
+    } else {
+      const startMs = parsed - OVERLAP_MS;
+      const desiredMs = Math.max(1000, Date.now() - startMs);
+      sinceParam = goDurationFromMs(desiredMs);
+      if (desiredMs > MAX_ALERTS_WINDOW_MS) {
+        // Backlog wider than one capped window: slice it server-side. `until` is the same Go-duration spelling
+        // and caps the query from above — [now − since, now − until] — so this cycle fetches [start, start +
+        // MAX], one tile of the backlog. The watermark then advances to the newest row fetched and the overlap
+        // re-covers every seam: successive cycles tile the backlog with no gaps and no query over the cap. A
+        // LAPI that ignored `until` would answer the whole window instead — slow, visibly failing, never
+        // silently wrong.
+        untilParam = goDurationFromMs(desiredMs - MAX_ALERTS_WINDOW_MS);
+        catchUpFromMs = startMs;
+        catchUpToMs = startMs + MAX_ALERTS_WINDOW_MS;
+        catchUpRemainingMs = desiredMs - MAX_ALERTS_WINDOW_MS;
+      }
+    }
+    let query = `/v1/alerts?since=${encodeURIComponent(sinceParam)}&limit=0&simulated=false&include_capi=false`;
+    if (untilParam) query += `&until=${encodeURIComponent(untilParam)}`;
+    const ar = await this.machineRequest('GET', query);
     if (ar.status >= 400) throw new SourceException(`HTTP ${ar.status} from ${ar.url}: ${truncate(ar.text, 300)}`);
     let alertRows;
     try { alertRows = JSON.parse(ar.text); } catch { alertRows = null; }
@@ -152,6 +190,9 @@ export class CrowdSecSource {
 
     if (progress) {
       progress(`Alerts: ${alertItems.length} row(s) since ${sinceParam}.`);
+      if (untilParam) {
+        progress(`Catch-up chunk ${new Date(catchUpFromMs).toISOString()} -> ${new Date(catchUpToMs).toISOString()}: ~${Math.round(catchUpRemainingMs / 3600000)}h of backlog remaining.`);
+      }
       progress(`Decisions: ${full ? 'full resync' : 'delta'} — ${nw.length} active, ${del.length} expired.`);
     }
 
