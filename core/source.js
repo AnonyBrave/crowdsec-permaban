@@ -161,10 +161,10 @@ export class CrowdSecSource {
       if (desiredMs > MAX_ALERTS_WINDOW_MS) {
         // Backlog wider than one capped window: slice it server-side. `until` is the same Go-duration spelling
         // and caps the query from above — [now − since, now − until] — so this cycle fetches [start, start +
-        // MAX], one tile of the backlog. The watermark then advances to the newest row fetched and the overlap
-        // re-covers every seam: successive cycles tile the backlog with no gaps and no query over the cap. A
-        // LAPI that ignored `until` would answer the whole window instead — slow, visibly failing, never
-        // silently wrong.
+        // MAX], one tile of the backlog. The watermark then advances to the tile end (or the newest row, whichever
+        // is newer) and the overlap re-covers every seam: successive cycles tile the backlog with no gaps and no
+        // query over the cap. A LAPI that ignored `until` would answer the whole window instead — slow, visibly
+        // failing, never silently wrong.
         untilParam = goDurationFromMs(desiredMs - MAX_ALERTS_WINDOW_MS);
         catchUpFromMs = startMs;
         catchUpToMs = startMs + MAX_ALERTS_WINDOW_MS;
@@ -199,14 +199,24 @@ export class CrowdSecSource {
       progress(`Decisions: ${full ? 'full resync' : 'delta'} — ${nw.length} active, ${del.length} expired.`);
     }
 
-    // Watermarks: the newest alert stamp held; the max decision id seen. An empty resync still yields 0 — finite,
-    // so the next poll is a delta instead of another 50 MB resync — while an empty delta yields undefined, so a
-    // held watermark is never lost.
+    // Watermarks: the max decision id seen; for alerts, the newest stamp held — or, on a capped tile, the tile end.
+    // An empty resync still yields 0 — finite, so the next poll is a delta instead of another 50 MB resync — while
+    // an empty delta yields undefined, so a held watermark is never lost.
     let newest = null;
     for (const a of alertRows ?? []) {
       const ts = String(a?.created_at ?? '');
       if (ts && (newest === null || ts > newest)) newest = ts;
     }
+    // A capped tile trusts its end too: `limit=0` means the answer was complete, so everything past the newest row
+    // is known-empty. A sparse tail (a spam burst ending mid-tile, or no rows at all) would stall max(created_at)
+    // below the tile end and every next cycle would re-fetch the same rows forever; the tile end keeps the tiling
+    // moving, and the 2 h overlap re-covers every seam. Normal mode (no `until`) keeps newest-only — its window
+    // end is "now", which the watermark must never jump to.
+    const tileEndMs = untilParam ? catchUpToMs : null;
+    const newestMs = newest === null ? null : Date.parse(newest);
+    const alertsWm = tileEndMs !== null && (newestMs === null || newestMs < tileEndMs)
+      ? new Date(tileEndMs).toISOString()
+      : newest ?? undefined;
     const ids = [...nw, ...del].map((d) => Number(d?.id)).filter((n) => Number.isFinite(n));
     // A loop, not `Math.max(...ids)`: a live full resync carries 100k+ decision ids (blocklist bans are permanent,
     // the count only grows) and spreading them as call arguments overflows the call stack — the cycle died with
@@ -216,7 +226,7 @@ export class CrowdSecSource {
       maxId = ids[0];
       for (const id of ids) if (id > maxId) maxId = id;
     } else maxId = full ? 0 : undefined;
-    return { items: [...alertItems, ...decItems], watermarks: { alerts: newest ?? undefined, decisions: maxId } };
+    return { items: [...alertItems, ...decItems], watermarks: { alerts: alertsWm, decisions: maxId } };
   }
 
   /// One ban = one manual alert carrying one decision, exactly the `cscli decisions add` shape: a CIDR value

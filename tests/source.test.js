@@ -172,7 +172,11 @@ test('SourceFetchEvents_StaleWatermark_SlicesTheBacklogWithUntil', async () => {
     const untilHours = parseDurationHours(until);
     assert.ok(untilHours !== null && untilHours > 21.9 && untilHours < 22.1, `until ≈ 22h, got ${until}`);
     assert.deepEqual(pulled.items.filter((e) => e.kind === 'alert').map((e) => e.id), [21], 'only the chunk slice arrives');
-    assert.equal(pulled.watermarks.alerts, inChunk.created_at);
+    // The tile answered in full (limit=0), so its end is known-empty past the newest row: the watermark jumps to the
+    // tile end — a sparse tail (a burst ending mid-tile) would otherwise stall max(created_at) below the end and
+    // every next cycle would re-fetch the same rows forever. The 2 h overlap re-covers the seam.
+    assert.equal(pulled.watermarks.alerts, new Date(Date.parse(wm) + 4 * 3600 * 1000).toISOString(),
+      'a capped tile advances to its end, not the sparse newest row');
     assert.ok(lines.some((l) => /^Catch-up chunk .*: ~22h of backlog remaining\.$/.test(l)),
       `the slice announces itself in the progress log, got ${JSON.stringify(lines)}`);
 
@@ -183,6 +187,21 @@ test('SourceFetchEvents_StaleWatermark_SlicesTheBacklogWithUntil', async () => {
     assert.equal(gHit.query.get('since'), '168h');
     assert.equal(gHit.query.get('until'), null);
     assert.equal(garbage.watermarks.alerts, fresher.created_at, 'the 7-day window covers every fixture alert');
+  } finally { m.close(); }
+});
+
+test('SourceFetchEvents_EmptyTileTail_AdvancesToTheTileEnd', async () => {
+  const wm = isoHoursFromNow(-26);                                        // backlog wider than one capped window
+  const m = await mockLapi({ alerts: [alert(41, isoHoursFromNow(-80))] }); // only a row before the tile start
+  try {
+    const lines = [];
+    const pulled = await m.source.fetchEvents({ alerts: wm, decisions: 5 }, (l) => lines.push(l));
+    const hit = m.hits.find((h) => h.url.startsWith('/v1/alerts?'));
+    assert.ok(hit.query.get('until') !== null, 'the backlog is still sliced');
+    assert.deepEqual(pulled.items.filter((e) => e.kind === 'alert').map((e) => e.id), [], 'the tile holds nothing');
+    assert.equal(pulled.watermarks.alerts, new Date(Date.parse(wm) + 4 * 3600 * 1000).toISOString(),
+      'an empty tile still advances the watermark to its end — a held stamp would re-fetch the same rows forever');
+    assert.ok(lines.some((l) => /^Alerts: 0 row\(s\) since /.test(l)), 'the empty tile is visible in the progress log');
   } finally { m.close(); }
 });
 
