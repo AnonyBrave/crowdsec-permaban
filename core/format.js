@@ -36,3 +36,40 @@ export function banEmoji(duration) {
   const hours = parseDurationHours(duration);
   return hours === null || hours < 0 || hours >= PERMANENT_BAN_HOURS ? '🔴' : '🟠';
 }
+
+// ── Human-readable duration ─────────────────────────────────────────────────────────────────────────────────
+// Go's Duration.String() ("3h59m24s", "876000h") is exact but reads like a regex, and a 90-day ban spelled
+// "2160h" makes the reader do the division. For display we collapse to two units at the magnitude that matters:
+// days+hours for a day or more, hours+minutes under a day, minutes+seconds under an hour. A zero trailing unit
+// is dropped ("90d", not "90d 0h"); an expired (negative) duration keeps its sign; unparseable input passes
+// through untouched so a strange server string is never silently blanked.
+const DURATION_UNITS_S = { ns: 1e-9, us: 1e-6, 'µs': 1e-6, ms: 1e-3, s: 1, m: 60, h: 3600 };
+
+/// Go-style duration → total seconds. Null when it cannot be parsed (same grammar as `parseDurationHours`).
+export function parseDurationSeconds(dur) {
+  const text = String(dur ?? '').trim();
+  const head = text.match(/^(-?)(\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))+$/);
+  if (!head) return null;
+  let seconds = 0;
+  for (const t of text.slice(head[1] ? 1 : 0).matchAll(/(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)/g))
+    seconds += Number(t[1]) * DURATION_UNITS_S[t[2]];
+  return head[1] ? -seconds : seconds;
+}
+
+/// Go duration → the most readable two-unit spelling: "2160h" → "90d", "3h59m24s" → "3h 59m", "58m52s" → "58m 52s".
+export function formatDuration(dur) {
+  const total = parseDurationSeconds(dur);
+  if (total === null) return String(dur ?? '');
+  const sign = total < 0 ? '-' : '';
+  let rest = Math.round(Math.abs(total));
+  const d = Math.floor(rest / 86400); rest -= d * 86400;
+  const h = Math.floor(rest / 3600); rest -= h * 3600;
+  const m = Math.floor(rest / 60);
+  const s = rest - m * 60;
+  let out;
+  if (d > 0) out = h > 0 ? `${d}d ${h}h` : `${d}d`;
+  else if (h > 0) out = m > 0 ? `${h}h ${m}m` : `${h}h`;
+  else if (m > 0) out = s > 0 ? `${m}m ${s}s` : `${m}m`;
+  else out = `${s}s`;
+  return sign + out;
+}

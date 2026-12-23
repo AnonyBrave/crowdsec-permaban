@@ -727,8 +727,8 @@ test('ExternalBans_IncrementalCycle_OneNotifyPerBan_OwnScenarioExcluded', async 
   const bans = h.notices.filter((n) => n.title === 'PermaBan — CrowdSec ban');
   assert.equal(bans.length, 3, 'A, C and D are announced; B is the app\'s own scenario');
   assert.equal(bans[0].body, '🟠 9.9.9.1 — crowdsecurity/ssh-bf — 4h — FR');
-  assert.equal(bans[1].body, '🔴 9.9.9.3 — manual/web-ui — 2160h — US');
-  assert.equal(bans[2].body, '🟠 9.9.9.4 — (no scenario) — 48h', 'empty country is omitted, empty scenario is labelled');
+  assert.equal(bans[1].body, '🔴 9.9.9.3 — manual/web-ui — 90d — US');
+  assert.equal(bans[2].body, '🟠 9.9.9.4 — (no scenario) — 2d', 'empty country is omitted, empty scenario is labelled');
   fs.rmSync(h.dir, { recursive: true, force: true });
 });
 

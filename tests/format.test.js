@@ -3,7 +3,7 @@
 // the 90-day line that separates a permaban (🔴) from a short CrowdSec ban (🟠).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseDurationHours, banEmoji, PERMANENT_BAN_HOURS } from '../core/format.js';
+import { parseDurationHours, banEmoji, formatDuration, PERMANENT_BAN_HOURS } from '../core/format.js';
 
 test('ParseDurationHours_GoStyleStrings', () => {
   assert.equal(parseDurationHours('876000h'), 876000);
@@ -30,4 +30,26 @@ test('BanEmoji_RedFor90DaysOrMore_OrangeForShorter', () => {
   assert.equal(banEmoji('30m'), '🟠');
   assert.equal(banEmoji('-1'), '🔴');                // CrowdSec spells "forever" with negative numbers
   assert.equal(banEmoji('weird'), '🔴');             // unparseable → the app's permanent flow, err on red
+});
+
+test('FormatDuration_TwoUnitsAtTheMagnitudeThatMatters', () => {
+  // A day or more → days + hours; a zero hour unit is dropped.
+  assert.equal(formatDuration('876000h'), '36500d');      // 100 years
+  assert.equal(formatDuration('2160h'), '90d');            // 90 days
+  assert.equal(formatDuration('48h'), '2d');
+  assert.equal(formatDuration('25h'), '1d 1h');
+  // Under a day → hours + minutes; a zero minute unit is dropped, seconds never show.
+  assert.equal(formatDuration('4h'), '4h');
+  assert.equal(formatDuration('3h59m24s'), '3h 59m');
+  assert.equal(formatDuration('1h30m'), '1h 30m');
+  // Under an hour → minutes + seconds.
+  assert.equal(formatDuration('58m52s'), '58m 52s');
+  assert.equal(formatDuration('30m'), '30m');
+  assert.equal(formatDuration('45s'), '45s');
+  // Edges: zero, negative (an expired ban keeps its sign), unparseable passes through untouched.
+  assert.equal(formatDuration('0s'), '0s');
+  assert.equal(formatDuration('-4h30m'), '-4h 30m');
+  assert.equal(formatDuration('weird'), 'weird');
+  assert.equal(formatDuration(''), '');
+  assert.equal(formatDuration(null), '');
 });

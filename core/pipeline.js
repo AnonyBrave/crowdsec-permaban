@@ -6,7 +6,7 @@ import { SourceAuthException, SourceException } from './source.js';
 import { fetchBlocklist, parseBlocklist } from './blocklist.js';
 import { cleanBlockList } from './settings.js';
 import { NOTIFY_CHUNK_LINES } from './notify.js';
-import { banEmoji } from './format.js';
+import { banEmoji, formatDuration } from './format.js';
 
 const DASHBOARD_DAYS = 14;
 const DASHBOARD_TOP = 5;
@@ -392,7 +392,7 @@ export class Pipeline {
             if (gate.send) {
               // The Discord marker: 🔴 permanent ban (90 days+), 🟠 shorter CrowdSec ban.
               const note = gate.suppressed > 0 ? ` — ${gate.suppressed} repeats deduped in the last ${gate.hours}h` : '';
-              autoBanMessages.push(`${banEmoji(s.permanentDuration)} ${c.ip} — ${decision.reason} (${s.permanentDuration})${note}`);
+              autoBanMessages.push(`${banEmoji(s.permanentDuration)} ${c.ip} — ${decision.reason} (${formatDuration(s.permanentDuration)})${note}`);
               if (gate.hours > 0) this.store.notifyMemoSet('issued', c.ip, { at: new Date().toISOString(), suppressed: 0 });
             } else {
               this.store.notifyMemoSet('issued', c.ip, { at: gate.at, suppressed: gate.suppressed + 1 });
@@ -454,8 +454,8 @@ export class Pipeline {
         const external = events.filter((e) => e.kind === 'decision' && e.decisionType === 'ban'
           && (e.decisionAction ?? '') !== 'unban' && !e.expired && !ownScenarios.has(e.scenario ?? ''));
         if (external.length > 0) {
-          const lines = external.map((d) => `${banEmoji(d.duration)} ${d.ip} — ${d.scenario || '(no scenario)'} — ${d.duration || '?'}${d.country ? ` — ${d.country}` : ''}`);
-          for (const d of external) this.log(`EXTERNAL BAN ${d.ip} — ${d.scenario || '(no scenario)'} (${d.duration || '?'})`);
+          const lines = external.map((d) => `${banEmoji(d.duration)} ${d.ip} — ${d.scenario || '(no scenario)'} — ${formatDuration(d.duration) || '?'}${d.country ? ` — ${d.country}` : ''}`);
+          for (const d of external) this.log(`EXTERNAL BAN ${d.ip} — ${d.scenario || '(no scenario)'} (${formatDuration(d.duration) || '?'})`);
           const title = 'PermaBan — CrowdSec ban';
           if (lines.length === 1) await this.notify(title, lines[0]);
           else if (lines.length <= EXTERNAL_BAN_GROUP_THRESHOLD)
