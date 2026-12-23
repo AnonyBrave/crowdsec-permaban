@@ -334,6 +334,10 @@ export class Pipeline {
     const full = !Number.isFinite(this.since.decisions) || resyncDue(this.store?.decisionSyncAt?.(), Date.now());
     const progress = (line) => this.progress(line);
     let events = [];
+    // Scenarios this app issues bans under — its own recidivist scenario plus every configured list's. Two uses:
+    // the alert-ingest filter below drops the app's own manual alerts re-served by the window, and the pre-POST
+    // check tells "the server already holds OUR ban" (adopt) from "someone else's ban" (post on top, coexist).
+    const ownScenarios = new Set([s.banScenario, ...(s.blocklists ?? []).map((b) => b?.banScenario)].filter(Boolean));
     try {
       // Withhold the decisions watermark on a full/resync cycle: the source must re-read the whole listing, or the
       // liveness sweep below would see only the new rows and falsely expire every other recent decision.
@@ -347,6 +351,14 @@ export class Pipeline {
       if (this.store?.since) Object.assign(this.store.since, this.since);   // persisted with the cycle's state.json write
       events = Array.isArray(pulled) ? pulled : (pulled?.items ?? []);
       result.eventsFetched = events.length;
+      // PermaBan's own manual alerts are pure noise coming back in: every ban this app issues (recidivist or
+      // imported-list) lands in LAPI as an alert, and the window re-serves it — prod measured 364 k of 606 k stored
+      // rows as blocklist re-ingestions of bans the app itself created (2026-12-23). The ban state lives in the
+      // decisions and the store's own records, never in these alerts, so they are dropped before the upsert.
+      // DECISIONS are deliberately NOT filtered: the recidivist count, the Banned view and reconcile read them.
+      const ownAlertCount = events.filter((e) => e.kind === 'alert' && ownScenarios.has(e.scenario ?? '')).length;
+      result.droppedOwnAlerts = ownAlertCount;
+      if (ownAlertCount > 0) events = events.filter((e) => !(e.kind === 'alert' && ownScenarios.has(e.scenario ?? '')));
       result.newEvents = this.store.upsertEvents(events);
     } catch (e) {
       if (e instanceof SourceException || e instanceof SourceAuthException) {   // source-side failure → report, retry sooner
@@ -406,10 +418,6 @@ export class Pipeline {
     const autoBanMessages = [];   // rule auto-bans only — imported-list bans never join the webhook alert
     const autoBanIps = [];        // same order as the messages — the storm summary headlines the first few
     let issuedCount = 0;          // rule bans issued this cycle, webhook suppression or not
-
-    // Scenarios this app issues bans under — its own recidivist scenario plus every configured list's. The pre-POST
-    // check tells "the server already holds OUR ban" (adopt) from "someone else's ban" (post on top, coexist).
-    const ownScenarios = new Set([s.banScenario, ...(s.blocklists ?? []).map((b) => b?.banScenario)].filter(Boolean));
 
     // 3) Apply rules.
     for (const c of candidates) {
@@ -590,8 +598,8 @@ export class Pipeline {
     result.autoBansTotal = this.store.autoBansTotal();
     result.connected = true;
 
-    if (result.newEvents > 0)
-      this.log(`Sync: ${result.eventsFetched} fetched (${result.newEvents} new), ${result.totalEvents} stored.`);
+    if (result.newEvents > 0 || result.droppedOwnAlerts > 0)
+      this.log(`Sync: ${result.eventsFetched} fetched (${result.newEvents} new${result.droppedOwnAlerts > 0 ? `, ${result.droppedOwnAlerts} own-alerts dropped` : ''}), ${result.totalEvents} stored.`);
 
     // The cycle's own timing belongs in the activity log too: it tells a watching user whether the next poll is seconds
     // or minutes away, and makes a slow first import obvious instead of silent.

@@ -88,6 +88,30 @@ test('Tick_LogsUnexpectedCycleErrors_InsteadOfFailingSilently', async () => {
   assert.ok(h.logs.some((l) => /CYCLE FAILED/.test(l)), `expected a CYCLE FAILED activity line, got ${JSON.stringify(h.logs)}`);
 });
 
+// PermaBan's own manual alerts come back through the alerts window: every ban the app itself issues (recidivist or
+// imported-list) lands in LAPI as an alert, and the 2 h window re-serves it — prod measured 364 k of 606 k stored
+// rows as blocklist re-ingestions of bans the app itself created (2026-12-23). They are dropped before the upsert:
+// the ban state lives in the decisions and the store's own records, never in these alerts. Decisions under own
+// scenarios are NOT filtered — the recidivist count, the Banned view and reconcile all read them.
+test('OwnScenarioAlerts_AreDroppedBeforeIngest', async () => {
+  const h = harness([
+    alert(1, '1.2.3.4', 50, 'ssh-bf', '2026-11-05T09:00:00.000Z', 'US'),
+    { source: 'crowdsec', kind: 'alert', id: 2, ip: '9.9.9.9', ts: '2026-11-05T09:00:00.000Z', country: '', scenario: 'manual/web-ui', eventsCount: 1 },
+    { source: 'crowdsec', kind: 'alert', id: 3, ip: '8.8.8.8', ts: '2026-11-05T09:00:00.000Z', country: '', scenario: 'blocklist/permaban', eventsCount: 1 },
+    { source: 'crowdsec', kind: 'decision', id: 4, ip: '9.9.9.9', ts: '2026-11-05T09:00:00.000Z', decisionType: 'ban', decisionAction: 'ban', expired: false, scenario: 'manual/web-ui' },
+  ], listSettings());
+  h.settings.initialized = true;
+
+  const r = await h.pipeline.runCycle();
+
+  assert.equal(r.eventsFetched, 4);                 // LAPI really returned all four rows
+  assert.equal(r.droppedOwnAlerts, 2);              // the recidivist-scenario and the list-scenario alerts are dropped
+  assert.equal(r.newEvents, 2);                     // foreign alert + own decision stored
+  assert.equal(h.store.totalEvents(), 2);
+  assert.ok(h.logs.some((l) => /own-alerts dropped/.test(l)), `expected the Sync line to report the drop, got ${JSON.stringify(h.logs)}`);
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
 test('FirstRun_BaselineNoNotify_AndAutoBansForeignRecidivist', async () => {
   const h = harness(seeds());
 
