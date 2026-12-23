@@ -260,6 +260,52 @@ export class CrowdSecSource {
     return { success: true, message: 'Decision added.', ids: extractIds(r.text) };
   }
 
+  /// One POST /v1/alerts carrying N manual alerts — the blocklist drain sends hundreds of IPs per cycle, and the
+  /// per-IP round trip dominated the old loop (prod probe 2026-02: ~20 ms/decision inside a batch vs ~50-75 ms per
+  /// single POST). The real LAPI answers 201 with the array of created decision ids (strings) and SILENTLY drops
+  /// entries whose value it cannot parse: a count mismatch means some alerts never landed, so the ids that did come
+  /// back are deleted again — the caller retries the whole chunk next cycle with nothing half-banned and nothing
+  /// recorded. Returns {success, message, ids, sent, created}.
+  async banBatch(ips, duration, reason, scenario) {
+    const list = (Array.isArray(ips) ? ips : []).map((ip) => String(ip ?? '').trim()).filter(Boolean);
+    if (list.length === 0) return { success: true, message: 'Nothing to ban.', ids: [], sent: 0, created: 0 };
+    const dur = String(duration ?? '').trim();
+    if (!dur) return { success: false, message: 'Duration is required.', ids: [], sent: list.length, created: 0 };
+    const now = new Date().toISOString();
+    const payload = list.map((value) => {
+      const scope = value.includes('/') ? 'range' : 'ip';
+      return {
+        scenario: scenario ?? '',
+        campaign_name: scenario ?? '',
+        message: reason ?? '',
+        events_count: 1,
+        start_at: now,
+        stop_at: now,
+        capacity: 0,
+        leakspeed: '0',
+        simulated: false,
+        events: [],
+        scenario_hash: '',
+        scenario_version: '',
+        source: { scope, value, ...(scope === 'range' ? { range: value } : {}) },
+        decisions: [{ type: 'ban', duration: dur, value, origin: 'cscli', scenario: scenario ?? undefined, scope }],
+      };
+    });
+    const r = await this.machineRequest('POST', '/v1/alerts', payload);
+    if (r.status >= 400) return { success: false, message: `HTTP ${r.status}: ${truncate(r.text, 300)}`, ids: [], sent: list.length, created: 0 };
+    const ids = parseIdList(r.text);
+    if (ids.length !== list.length) {
+      // Partial landing: delete what did land so the retry starts from a clean slate — no half-banned IP, no store
+      // row claiming a ban that is not there. A gone id answering 500 "doesn't exist" is fine either way.
+      for (const id of ids) {
+        const n = Number(id);
+        if (Number.isFinite(n)) await this.machineRequest('DELETE', `/v1/decisions/${n}`);
+      }
+      return { success: false, message: `LAPI created ${ids.length} of ${list.length} decisions — the created ones were removed again.`, ids, sent: list.length, created: ids.length };
+    }
+    return { success: true, message: 'Decision added.', ids, sent: list.length, created: ids.length };
+  }
+
   /// One unban = DELETE /v1/decisions/{id} with the machine token. A gone id answers 500 "doesn't exist" — the
   /// end state (no active decision) is reached either way, so it counts as success with nothing removed.
   async unban(decisionId) {
@@ -335,12 +381,17 @@ function mapDecision(d, isDeleted) {
   };
 }
 
-/// The ban response's ids, best-effort: the pipeline tracks bans by IP, so a missing id is never a failure.
-function extractIds(text) {
+/// The ban response's created ids as an array: the real LAPI answers a plain array of id strings
+/// (["1621237",…] — verified live); object shapes ({id}, {uuid}, arrays thereof) stay tolerated best-effort.
+function parseIdList(text) {
   try {
     const doc = JSON.parse(text);
-    if (Array.isArray(doc)) return doc.map((a) => String(a?.id ?? a?.uuid ?? '')).filter(Boolean).join(',') || null;
-    const id = doc?.id ?? doc?.uuid;
-    return id === undefined || id === null ? null : String(id);
-  } catch { return null; }
+    const arr = Array.isArray(doc) ? doc : [doc];
+    return arr.map((a) => String(typeof a === 'object' && a !== null ? (a.id ?? a.uuid ?? '') : (a ?? ''))).filter(Boolean);
+  } catch { return []; }
+}
+
+/// The ban response's ids, best-effort: the pipeline tracks bans by IP, so a missing id is never a failure.
+function extractIds(text) {
+  return parseIdList(text).join(',') || null;
 }

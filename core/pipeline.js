@@ -20,6 +20,11 @@ const FULL_SYNC_HOURS = 24;
 /// message per ban, so a bulk CrowdSec decision (or a misconfigured scenario) never floods the channel.
 const EXTERNAL_BAN_GROUP_THRESHOLD = 20;
 
+// Blocklist bans go out in chunks of this many IPs per POST: the prod probe (2026-02) measured ~20 ms/decision
+// inside a batch of 30 vs ~50-75 ms per single-IP POST, so batching keeps a cap-sized drain at a few seconds;
+// 100 also keeps a failed chunk's retry small.
+const LIST_BAN_BATCH = 100;
+
 /// The incremental decision pull is cheap, but the Web UI's expiry/unban bookkeeping can drift between full reads, so
 /// the whole listing is re-paged on a cadence: `resyncDue` is true when there is no stamp yet (first run, or a store
 /// that predates this schedule) or the last full sync is at least `intervalMs` old. Pure and exported so the cadence
@@ -44,6 +49,11 @@ export class Pipeline {
     this.running = false;
     this.timer = null;
     this.busy = null;   // one cycle at a time, like the C# SemaphoreSlim(1,1)
+    // Deferred blocklist IPs (url → Set): what a fetched snapshot could not ban within capPerCycle. Drained at cap
+    // every cycle — not only on refresh — so a big list absorbs in hours instead of weeks. Memory-only by design:
+    // a restart re-populates it at the next refresh (≤ refreshMinutes), and persisting 100k IPs into state.json
+    // every cycle would cost more than the wait.
+    this.pendingListBans = new Map();
     // History watermark per stream: `alerts` only ever needs rows created after the newest alert we already hold
     // (older alerts are final — their events_count cannot grow outside the lookback window), while `decisions` is always
     // re-read in full because a ban row changes when it expires. Restored from `state.json` on load, so a restart resumes
@@ -120,39 +130,73 @@ export class Pipeline {
     const addedAll = [];
     const unbannedAll = [];
 
-    if (successCount > 0) {
-      const byIp = new Map(this.store.activeDecisions().map((d) => [d.ip, d]));   // "already blocked" — foreign decisions are never adopted
+    // Work list = the lists fetched this cycle PLUS drain entries for the still-pending IPs of earlier snapshots.
+    // A "not due" list still owes its deferred remainder: the snapshot is authoritative until the next fetch, so the
+    // remainder drains at capPerCycle every cycle instead of waiting for the next download (the prod pain: a 100k
+    // list at 500 bans/60 min took weeks; this takes hours). Pending is memory-only by design — a restart
+    // re-populates it at the next refresh.
+    const work = [...fetched];
+    const fetchedUrls = new Set(fetched.map((f) => f.url));
+    for (const [url, pending] of this.pendingListBans) {
+      if (fetchedUrls.has(url) || pending.size === 0) continue;   // fetched this cycle (the new snapshot replaces it), or nothing owed
+      const cfg = configs.find((c) => c.url === url);
+      if (!cfg) { this.pendingListBans.delete(url); continue; }   // row removed/disabled — orphaned snapshot
+      work.push({ cfg, url, ips: pending, remaining: Math.max(1, cfg.capPerCycle), detail: result.blocklists.find((d) => d.url === url), deferred: new Set() });
+    }
 
-      for (const f of fetched) {
-        for (const ip of f.ips) {
-          const orig = this.store.blockEntry(ip);
-          if (!orig) {
-            if (f.remaining <= 0) continue;                    // cap spent: nothing to ban this cycle, source bookkeeping stays free on re-appearance
-            if (byIp.has(ip)) continue;                        // blocked by someone else — the lists do not adopt it
-            if (this.store.isAutoBanned(ip)) { this.store.recordBlockBan(ip, f.url); continue; }   // app-banned by rules: adopt, no POST
-            const reason = `${s.banReasonPrefix}: imported blocklist`;
-            const ban = await this.source.ban(ip, s.permanentDuration, reason, f.cfg.banScenario ?? s.banScenario);
-            if (!ban.success) { this.log(`BLOCKLIST BAN FAILED ${ip}: ${ban.message}`); continue; }
-            this.store.recordAutoBan(ip, null, '', 0, reason);   // lifetime counter + "by app" flag, same as every app ban
-            this.store.recordBlockBan(ip, f.url);
-            addedAll.push(ip); f.remaining--; f.detail.added++;
-            this.log(`BLOCKLIST-BANNED ${ip} — imported list (${f.url})`);
-          } else {
-            const wasAbsent = !!orig.removedAt;                // a global window closed by this refreshed listing
-            this.store.recordBlockBan(ip, f.url);              // presence bookkeeping: join the source set / close the window (free)
-            if (!wasAbsent || byIp.has(ip)) continue;         // normal present entry, or its ban is already live on the server
-            if (f.remaining <= 0) continue;
-            const reason = `${s.banReasonPrefix}: imported blocklist`;
-            const ban = await this.source.ban(ip, s.permanentDuration, reason, f.cfg.banScenario ?? s.banScenario);
-            if (ban.success) {
-              this.store.recordAutoBan(ip, null, '', 0, reason);
-              addedAll.push(ip); f.remaining--; f.detail.added++;
-              this.log(`BLOCKLIST-BANNED ${ip} — back on the imported list (${f.url})`);
-            } else this.log(`BLOCKLIST BAN FAILED ${ip}: ${ban.message}`);
-          }
+    const byIp = (work.length > 0 || successCount > 0)
+      ? new Map(this.store.activeDecisions().map((d) => [d.ip, d]))   // "already blocked" — foreign decisions are never adopted
+      : null;
+
+    for (const f of work) {
+      // Classify every IP of the snapshot against the current state, then ban the eligible ones in chunks. The cap is
+      // enforced at classification time (eligible never exceeds what is left of `remaining`); a failed chunk goes back
+      // to the pending set and retries next cycle — nothing is recorded for a ban that is not on the server.
+      const eligible = [];
+      const deferred = new Set();
+      for (const ip of f.ips) {
+        const orig = this.store.blockEntry(ip);
+        if (!orig) {
+          if (eligible.length >= f.remaining) { deferred.add(ip); continue; }   // cap spent this cycle: source bookkeeping stays free on re-appearance
+          if (byIp.has(ip)) continue;                        // blocked by someone else — the lists do not adopt it
+          if (this.store.isAutoBanned(ip)) { this.store.recordBlockBan(ip, f.url); continue; }   // app-banned by rules: adopt, no POST
+          eligible.push({ ip, rebanned: false });
+        } else {
+          const wasAbsent = !!orig.removedAt;                // a global window closed by this refreshed listing
+          this.store.recordBlockBan(ip, f.url);              // presence bookkeeping: join the source set / close the window (free)
+          if (!wasAbsent || byIp.has(ip)) continue;         // normal present entry, or its ban is already live on the server
+          if (eligible.length >= f.remaining) { deferred.add(ip); continue; }
+          eligible.push({ ip, rebanned: true });
         }
       }
+      if (eligible.length === 0) { f.deferred = deferred; continue; }
+      const reason = `${s.banReasonPrefix}: imported blocklist`;
+      const scenario = f.cfg.banScenario ?? s.banScenario;
+      for (let i = 0; i < eligible.length; i += LIST_BAN_BATCH) {
+        const chunk = eligible.slice(i, i + LIST_BAN_BATCH);
+        const r = await this.source.banBatch(chunk.map((e) => e.ip), s.permanentDuration, reason, scenario);
+        if (!r.success) {
+          this.log(`BLOCKLIST BAN FAILED (${chunk.length} ip): ${r.message} — the chunk stays pending and retries next cycle.`);
+          for (const e of chunk) deferred.add(e.ip);
+          continue;
+        }
+        for (const e of chunk) {
+          this.store.recordAutoBan(e.ip, null, '', 0, reason);   // lifetime counter + "by app" flag, same as every app ban
+          this.store.recordBlockBan(e.ip, f.url);
+          addedAll.push(e.ip); f.remaining--; f.detail.added++;
+          this.log(`BLOCKLIST-BANNED ${e.ip} — ${e.rebanned ? 'back on the imported list' : 'imported list'} (${f.url})`);
+        }
+      }
+      f.deferred = deferred;
+    }
 
+    // A fresh snapshot replaces the pending set (authoritative); the deferred remainder becomes the next cycle's debt.
+    for (const f of work) {
+      if (f.deferred.size > 0) this.pendingListBans.set(f.url, f.deferred);
+      else this.pendingListBans.delete(f.url);
+    }
+
+    if (successCount > 0) {
       // 2) Removal pass over every tracked entry, after bans so re-adds have closed their windows. For each refreshing list that misses the IP, its source ends; a global window opens only when no refreshing list claims it any more (`sources` empty), and the unban fires once the **longest** configured grace among this cycle's downloads has run out. A source with an open window from earlier cycles stays eligible: every refreshing list confirms the absence in its real listing, so the unban runs under whichever of those URLs still has cap left.
       const tracked = [...this.store.blockTracked()];
       const unbanMsMax = Math.max(0, ...fetched.map((f) => f.cfg.unbanMinutes)) * 60_000;   // union rule: longest wins
@@ -181,13 +225,13 @@ export class Pipeline {
         } else this.log(`BLOCKLIST UNBAN FAILED ${e.ip}: ${r.message}`);
       }
 
-      result.blocklistAdded = addedAll.length;
-      result.blocklistUnbanned = unbannedAll.length;
-      result.blocklistTracked = this.store.blocklistSnapshot().tracked;   // after bans/removals, what the lists own now
       if (unbansSkipped > 0)
         this.progress(`Blocklist unbans: ${unbansSkipped} IP(s) still due but over this cycle's cap — they stay tracked and continue next cycle.`);
     }
 
+    result.blocklistAdded = addedAll.length;
+    result.blocklistUnbanned = unbannedAll.length;
+    result.blocklistTracked = this.store.blocklistSnapshot().tracked;   // after bans/removals, what the lists own now
     result.blocklistSkip = successCount > 0 ? null : (anyFetchFailed ? 'fetch failed' : 'not due');
     return { added: addedAll, unbanned: unbannedAll };
   }

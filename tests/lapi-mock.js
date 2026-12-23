@@ -8,11 +8,21 @@ import http from 'node:http';
 import { Buffer } from 'node:buffer';   // ESM has no guaranteed global Buffer
 import { parseDurationHours } from '../core/format.js';
 
+// The real LAPI silently drops manual-alert entries whose value is not an address (verified live: a garbage value
+// comes back as a 201 with one id missing, no error word). The mock mirrors the drop so partial-batch handling is
+// tested against the real contract. Loose on purpose: dotted-quad v4 (optional /len) or anything with a colon.
+const isAddressValue = (v) => {
+  const t = String(v ?? '').trim();
+  if (t.includes(':')) return t.length > 1;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(\/\d{1,2})?$/.exec(t);
+  return !!m && m.slice(1, 5).every((o) => Number(o) <= 255);
+};
+
 export const MACHINE = 'permaban';
 export const PASSWORD = 'pw';
 export const BOUNCER = 'bk-test';
 
-export async function mockLapi({ alerts = [], active = [], expired = [], bouncerKey = BOUNCER, machine = MACHINE, password = PASSWORD, listFails = false, manyRows = false } = {}) {
+export async function mockLapi({ alerts = [], active = [], expired = [], bouncerKey = BOUNCER, machine = MACHINE, password = PASSWORD, listFails = false, manyRows = false, alertsFail = false } = {}) {
   const hits = [];
   const state = {
     active: [...active],                 // live decisions, id-ascending
@@ -74,16 +84,22 @@ export async function mockLapi({ alerts = [], active = [], expired = [], bouncer
       }
       if (p === '/v1/alerts' && req.method === 'POST') {
         if (!machineOk) return json(401, { message: 'unauthorized' });
-        // A manual-alert batch: one decision per alert, exactly like `cscli decisions add`.
+        if (alertsFail) return json(500, { message: 'boom' });
+        // A manual-alert batch: one decision per alert, exactly like `cscli decisions add`. The real LAPI answers
+        // 201 with the array of created decision ids (plain strings) and silently drops entries whose value is not
+        // an address — the mock mirrors both, so banBatch's partial-landing cleanup is tested for real.
+        const ids = [];
         for (const a of Array.isArray(body) ? body : []) {
           const d = a?.decisions?.[0];
-          if (!d) continue;
+          if (!d || !isAddressValue(d.value)) continue;
+          const id = state.nextId++;
           state.active.push({
-            id: state.nextId++, value: d.value, scenario: d.scenario ?? '', scope: d.scope ?? 'Ip',
+            id, value: d.value, scenario: d.scenario ?? '', scope: d.scope ?? 'Ip',
             type: d.type ?? 'ban', origin: d.origin ?? 'cscli', duration: d.duration ?? '0s',
           });
+          ids.push(String(id));
         }
-        return json(200, { uuid: 'mock-uuid' });
+        return json(201, ids);
       }
 
       // ── bouncer side ─────────────────────────────────────────────────────────────

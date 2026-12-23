@@ -273,6 +273,60 @@ test('SourceBan_PostsOneManualAlertPerIp_CidrUsesRangeScope', async () => {
   } finally { m.close(); }
 });
 
+test('SourceBanBatch_OnePostCarriesEveryIp_AndAnswersTheCreatedIds', async () => {
+  const m = await mockLapi();
+  try {
+    const r = await m.source.banBatch(['8.8.8.8', '8.8.4.4', '1.1.1.1'], '876000h', 'permaban: imported blocklist', 'blocklist/permaban');
+    assert.equal(r.success, true);
+    assert.equal(r.sent, 3);
+    assert.equal(r.created, 3);
+    assert.equal(r.ids.length, 3, 'the real LAPI answers the array of created decision ids');
+    const post = m.hits.find((h) => h.url === '/v1/alerts' && h.method === 'POST');
+    assert.ok(post, 'the batch went out as manual alerts');
+    assert.equal(post.body.length, 3, 'one alert per IP in a single POST');
+    assert.deepEqual(post.body[0].decisions[0], { type: 'ban', duration: '876000h', value: '8.8.8.8', origin: 'cscli', scenario: 'blocklist/permaban', scope: 'ip' });
+    // Round-trip: every decision is live server-side.
+    assert.equal(m.state.active.length, 3);
+
+    // An empty batch is an honest no-op — nothing goes out.
+    const before = m.hits.length;
+    const empty = await m.source.banBatch([], '1h', 'r', 's');
+    assert.equal(empty.success, true);
+    assert.equal(empty.sent, 0);
+    assert.equal(m.hits.length, before, 'no HTTP for an empty batch');
+    // A missing duration never reaches the server.
+    assert.equal((await m.source.banBatch(['1.2.3.4'], '', 'r', 's')).success, false);
+  } finally { m.close(); }
+});
+
+test('SourceBanBatch_PartialLanding_CleansUpTheCreatedIds_AndReportsFailure', async () => {
+  const m = await mockLapi();
+  try {
+    // The real LAPI silently drops values it cannot parse (verified live): 2 valid + 1 garbage answer 201 with
+    // only 2 ids and no error. banBatch must not claim success — the created decisions are deleted again and the
+    // caller retries the whole chunk next cycle with nothing half-banned and nothing recorded.
+    const r = await m.source.banBatch(['8.8.8.8', 'not-an-ip', '8.8.4.4'], '876000h', 'permaban: imported blocklist', 'blocklist/permaban');
+    assert.equal(r.success, false);
+    assert.equal(r.sent, 3);
+    assert.equal(r.created, 2, 'only the two valid alerts were created');
+    assert.match(r.message, /2 of 3/);
+    assert.equal(m.state.active.length, 0, 'the created decisions were deleted again — nothing half-banned');
+    const dels = m.hits.filter((h) => h.method === 'DELETE');
+    assert.equal(dels.length, 2, 'one DELETE per created id');
+  } finally { m.close(); }
+});
+
+test('SourceBanBatch_ServerError_FailsWithoutClaims', async () => {
+  const m = await mockLapi({ alertsFail: true });
+  try {
+    const r = await m.source.banBatch(['8.8.8.8', '8.8.4.4'], '876000h', 'r', 's');
+    assert.equal(r.success, false);
+    assert.match(r.message, /HTTP 500/);
+    assert.equal(r.created, 0);
+    assert.equal(m.state.active.length, 0);
+  } finally { m.close(); }
+});
+
 test('SourceUnban_DeletesServerSide_AndMissingIsIdempotent', async () => {
   const m = await mockLapi();
   try {

@@ -31,14 +31,26 @@ const banDecision = (id, ip, ts, { expired = false, country = '' } = {}) =>
 // deployment where the polled listing never shows a decision the server actually has (capped listing).
 function mockSource(events, serverBans = new Map()) {
   const calls = [];
-  return {
-    calls,
+  const batchCalls = [];
+  const source = {
+    calls, batchCalls,
+    // `batchFail = true` simulates the real LAPI's partial batch answer (silent drop → fewer ids than sent): the
+    // pipeline must keep the chunk pending instead of recording bans that are not on the server.
+    batchFail: false,
     setEvents: (e) => { events = e; },
     async fetchEvents() { return events.map((e) => ({ ...e })); },
     async ban(ip, duration, reason, scenario) { calls.push({ ip, duration, reason, scenario }); return { success: true, message: 'Decision added', ids: '1' }; },
+    async banBatch(ips, duration, reason, scenario) {
+      const list = [...ips];
+      batchCalls.push({ ips: list, duration, reason, scenario });
+      for (const ip of list) calls.push({ ip, duration, reason, scenario });   // per-IP view, exactly like ban()
+      if (source.batchFail) return { success: false, message: `mock: LAPI created 0 of ${list.length} decisions`, ids: [], sent: list.length, created: 0 };
+      return { success: true, message: 'Decision added', ids: list.map((_, i) => String(i + 1)), sent: list.length, created: list.length };
+    },
     async unban(id) { calls.push({ unban: id }); return { success: true, message: 'Decision removed', deleted: 1 }; },
     async findActiveBans(ip) { return (serverBans.get(ip) ?? []).map((scenario) => ({ scenario })); },
   };
+  return source;
 }
 
 // `fetcher` is the imported-list seam (async url → list text); when it throws, the pipeline logs and keeps its state.
@@ -276,6 +288,60 @@ test('BlocklistBans_NeverReachTheWebhook_RuleAutoBansStillDo', async () => {
   for (const n of h.notices) assert.ok(!n.includes('imported list ban'), `list ban leaked into the webhook: ${n}`);
   for (const n of h.notices) assert.ok(!n.includes('imported list ban'), `list ban leaked into the webhook: ${n}`);
 
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+// A synthetic list of n public IPs (198.18/16 is benchmark space — never routed, never real).
+const listIps = (n) => Array.from({ length: n }, (_, i) => `198.18.0.${i + 1}`).join('\n');
+
+test('BlocklistBans_GoOutInBatches_NotOnePostPerIp', async () => {
+  const h = harness([], listSettings({ capPerCycle: 250 }), async () => listIps(250));
+  const r = await h.pipeline.runCycle();
+  assert.equal(r.blocklistAdded, 250);
+  assert.deepEqual(h.source.batchCalls.map((b) => b.ips.length), [100, 100, 50], 'chunks of 100 — the size the prod probe measured');
+  assert.equal(h.source.calls.filter((c) => c.ip).length, 250, 'every IP is still recorded per-IP');
+  assert.equal(h.source.batchCalls[0].scenario, 'blocklist/permaban');
+  assert.match(h.source.batchCalls[0].reason, /^permaban: imported blocklist$/);
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('BlocklistRemainder_DrainsEveryCycle_NotOnlyRefreshCycles', async () => {
+  // The prod pain this fixes: a 250-IP list with capPerCycle 100 used to wait for the next refresh (60 min) for the
+  // remaining 150 — a 100k list took weeks. The deferred remainder now drains at capPerCycle every cycle.
+  const fetchCalls = [];
+  const h = harness([], listSettings({ capPerCycle: 100 }), async (url) => { fetchCalls.push(url); return listIps(250); });
+
+  const r1 = await h.pipeline.runCycle();
+  assert.equal(r1.blocklistAdded, 100, 'cycle 1: fetch + the first 100');
+  assert.equal(h.source.batchCalls.length, 1);
+
+  const r2 = await h.pipeline.runCycle();
+  assert.equal(r2.blocklistSkip, 'not due', 'the list is not re-fetched…');
+  assert.equal(r2.blocklistAdded, 100, '…but the remainder still drains at cap');
+  assert.equal(fetchCalls.length, 1, 'no second download');
+
+  const r3 = await h.pipeline.runCycle();
+  assert.equal(r3.blocklistAdded, 50, 'cycle 3: the last 50');
+  assert.equal(h.pipeline.pendingListBans.has('https://example.test/list'), false, 'the pending set is empty afterwards');
+
+  const r4 = await h.pipeline.runCycle();
+  assert.equal(r4.blocklistAdded, 0, 'nothing left to drain');
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('BlocklistBatchFailure_StaysPending_AndRetriesNextCycle', async () => {
+  const h = harness([], listSettings({ capPerCycle: 100 }), async () => listIps(120));
+  h.source.batchFail = true;
+  const r1 = await h.pipeline.runCycle();
+  assert.equal(r1.blocklistAdded, 0, 'a failed batch records nothing');
+  assert.ok(h.logs.some((l) => /BLOCKLIST BAN FAILED/.test(l)), `the failure is visible in the activity log: ${JSON.stringify(h.logs)}`);
+  assert.equal(h.pipeline.pendingListBans.get('https://example.test/list').size, 120, 'the failed chunk stays pending — plus the 20 that were over cap');
+
+  h.source.batchFail = false;
+  const r2 = await h.pipeline.runCycle();
+  assert.equal(r2.blocklistAdded, 100, 'next cycle retries the pending chunk');
+  const r3 = await h.pipeline.runCycle();
+  assert.equal(r3.blocklistAdded, 20, 'and the over-cap remainder follows');
   fs.rmSync(h.dir, { recursive: true, force: true });
 });
 
