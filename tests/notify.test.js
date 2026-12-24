@@ -203,9 +203,11 @@ test('Pipeline_FailingNotifierBecomesAnActivityLineNotACycleCrash', async () => 
 });
 
 test('MaskWebhookUrl_KeepsHostAndIdButMasksTheDiscordToken', () => {
-  const masked = maskWebhookUrl('https://discord.com/api/webhooks/1570559031003848838/B2PeQeGTN8MgcZQyVWTbCkTWbQPf9uz3alcefB6wcM1vk7Mdi7Lbq7aTL0GtW0HWhmH1');
+  // The id is public-safe (maskWebhookUrl keeps it); the token is ALWAYS fake here — a real one committed to a
+  // public repo is a live credential (the 2026-12-24 security scan caught exactly that in this line).
+  const masked = maskWebhookUrl('https://discord.com/api/webhooks/1570559031003848838/FAKE0000000000000000000000000000000000000000000000000000000000000000');
   assert.equal(masked, 'discord.com/api/webhooks/1570559031003848838/…');
-  assert.ok(!masked.includes('B2PeQeGTN8'), 'the token must never appear');
+  assert.ok(!masked.includes('FAKE00000000'), 'the token must never appear');
 });
 
 test('MaskWebhookUrl_PassesThroughOtherUrlsAndHandlesGarbage', () => {
