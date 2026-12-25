@@ -270,6 +270,62 @@ function appendBatch(name) {
   return true;
 }
 
+// Optimistic row removal: a ban/unban click drops the row from its grid the instant it lands — state, tbody, loaded
+// window and pager counter together — instead of waiting for the server round trip (ban POST + a full cycle) to
+// confirm it. Each `drop*` returns { row, index } (or null when the row is not in the list) so a failed request can
+// hand it back with `restore*`: the row goes back only when genuinely absent (a cycle may have arrived over SSE in
+// between), and the full repaint re-sorts it into place. `repaintWindow` is `renderGrid` minus the window reset — a
+// ban deep in a scrolled list must not teleport the user back to the top. Exported for the offline grid tests, like
+// the window helpers above.
+function repaintWindow(name) {
+  const g = grids[name];
+  const visible = sortRows(filterRows(g.rows, g.text, g.keys), g.key, g.dir);
+  const total = visible.length;
+  g.loaded = Math.min(g.loaded, total);   // clamp: the dropped row may have been the last loaded one
+  $(g.body).innerHTML = visible.slice(0, g.loaded).map((x) => name === 'candidatesGrid' ? rowCandidate(x) : rowBanned(x)).join('');
+  if (g.empty) {
+    const e = $(g.empty);
+    e.textContent = g.text ? 'No rows match this filter.' : 'Nothing here yet — rows appear once the first cycle lands.';
+    if (total > 0) e.classList.add('hidden'); else e.classList.remove('hidden');
+  }
+  paintPager(name, total);
+  wireButtons($(g.body));   // the repaint mints fresh nodes: rewire their buttons exactly once (`data-bound` marker)
+}
+
+function dropCandidate(ip) {
+  const g = grids.candidatesGrid;
+  const i = g.rows.findIndex((r) => r.ip === ip);
+  if (i < 0) return null;
+  const row = g.rows.splice(i, 1)[0];
+  g.loaded = Math.max(0, g.loaded - 1);   // the clicked row was inside the loaded window
+  if (!g.rows.length) renderGrid('candidatesGrid');   // last row gone: empty-state message + a fresh window
+  else repaintWindow('candidatesGrid');
+  return { row, i };
+}
+
+function restoreCandidate(dropped) {
+  const g = grids.candidatesGrid;
+  if (!g.rows.some((r) => r.ip === dropped.row.ip)) g.rows.push(dropped.row);
+  renderGrid('candidatesGrid');
+}
+
+function dropBanned(id) {
+  const g = grids.bannedGrid;
+  const i = g.rows.findIndex((r) => r.id === id);
+  if (i < 0) return null;
+  const row = g.rows.splice(i, 1)[0];
+  g.loaded = Math.max(0, g.loaded - 1);
+  if (!g.rows.length) renderGrid('bannedGrid');
+  else repaintWindow('bannedGrid');
+  return { row, i };
+}
+
+function restoreBanned(dropped) {
+  const g = grids.bannedGrid;
+  if (!g.rows.some((r) => r.id === dropped.row.id)) g.rows.push(dropped.row);
+  renderGrid('bannedGrid');
+}
+
 for (const name of Object.keys(grids)) {
   for (const th of document.querySelectorAll(`#${name} th[data-key]`)) {
     const label = th.textContent;   // headers are static: wrap once, then listen
@@ -430,23 +486,53 @@ function shortReason(r) { return r.length > 70 ? r.slice(0, 69) + '…' : r; }
 // `root` scopes the wiring: `renderGrid` wires the whole page (rows painted fresh), `appendBatch` wires only its appended
 // body. Each control carries a `data-bound` marker so a row appended on a scroll is wired exactly once — re-wiring the
 // same button on every paint would fire the ban/unban request twice on one click.
+// Ban/unban rows leave the grid optimistically — `drop*` at click time, `restore*` only when the request fails and no
+// fresh cycle arrived to repaint from; on success the server's own cycle stays the truth for everything else.
 function wireButtons(root = document) {
   root.querySelectorAll('[data-ban]').forEach((b) => {
     if (b.dataset.bound) return;
     b.dataset.bound = '1';
     b.addEventListener('click', async () => {
-      const r = await fetch('/api/ban', { method: 'POST', body: JSON.stringify({ ip: b.dataset.ban, score: Number(b.dataset.score ?? 0) }) }).then((x) => x.json());
-      banner(r.ok ? `Banned ${b.dataset.ban}` : `Ban failed: ${r.message}`, r.ok ? 'ok' : 'error');
-      if (r.cycle) renderCycle(r.cycle);
+      const ip = b.dataset.ban;
+      const dropped = dropCandidate(ip);   // state + tbody + pager + wiring, all at once — the row is gone from the page now
+      let r = null;
+      try {
+        r = await fetch('/api/ban', { method: 'POST', body: JSON.stringify({ ip, score: Number(b.dataset.score ?? 0) }) }).then((x) => x.json());
+      } catch (e) { /* the server never answered: r stays null */ }
+      if (r?.ok) {
+        banner(`Banned ${ip}`, 'ok');
+        if (r.cycle) {
+          // The fresh cycle is the truth for the Banned view and the cards — but the just-banned IP must not ride back
+          // into the candidate list (it can, tagged "banned by app", while the decision listing is incomplete): the row
+          // is gone because the user asked for it gone.
+          if (Array.isArray(r.cycle.candidates)) r.cycle.candidates = r.cycle.candidates.filter((c) => c.ip !== ip);
+          renderCycle(r.cycle);
+        }
+        return;
+      }
+      banner(r ? `Ban failed: ${r.message}` : `Ban failed: ${ip} — the server never answered`, 'error');
+      if (r?.cycle) renderCycle(r.cycle);           // the failed candidate is still in the fresh cycle: the row returns on its own
+      else if (dropped) restoreCandidate(dropped);  // no cycle to lean on: hand the row back by hand
     });
   });
   root.querySelectorAll('[data-unban]').forEach((b) => {
     if (b.dataset.bound) return;
     b.dataset.bound = '1';
     b.addEventListener('click', async () => {
-      const r = await fetch('/api/unban', { method: 'POST', body: JSON.stringify({ decisionId: Number(b.dataset.unban) }) }).then((x) => x.json());
-      banner(r.ok ? `Unbanned decision ${b.dataset.unban} (${r.deleted} removed)` : `Unban failed: ${r.message}`, r.ok ? 'ok' : 'error');
-      if (r.cycle) renderCycle(r.cycle);
+      const id = Number(b.dataset.unban);
+      const dropped = dropBanned(id);   // same optimistic removal as the ban button
+      let r = null;
+      try {
+        r = await fetch('/api/unban', { method: 'POST', body: JSON.stringify({ decisionId: id }) }).then((x) => x.json());
+      } catch (e) { /* the server never answered: r stays null */ }
+      if (r?.ok) {
+        banner(`Unbanned decision ${id} (${r.deleted} removed)`, 'ok');
+        if (r.cycle) renderCycle(r.cycle);   // the server expires the decision before its cycle: the row is gone from it
+        return;
+      }
+      banner(r ? `Unban failed: ${r.message}` : `Unban failed: decision ${id} — the server never answered`, 'error');
+      if (r?.cycle) renderCycle(r.cycle);
+      else if (dropped) restoreBanned(dropped);
     });
   });
   root.querySelectorAll('[data-profile]').forEach((el) => {
@@ -657,10 +743,10 @@ loadState();
 
 // Named exports for the offline UI tests (`tests/render.test.js`, `tests/grid.test.js`): they execute this exact file under a minimal DOM shim in
 // Node, so the render path a browser runs is verified without a browser — charts, stripped scenario labels, guard hints, grid sorting + filter matching,
-// and now the dedicated Blocklists tab rows (+ Add list / collect). `loadState` is exported too: a fresh page must paint from `/api/state` alone (no SSE frame,
+// the optimistic ban/unban row removal, and now the dedicated Blocklists tab rows (+ Add list / collect). `loadState` is exported too: a fresh page must paint from `/api/state` alone (no SSE frame,
 // no "Refresh now" click) — including fillSettingsForm painting the working rows from `/api/state` settings.
 // The page itself loads app.js as an ES module and ignores these; zero dependencies stay.
-export { renderCycle, guard, loadState, searchCandidate, searchBanned, fillSettingsForm, collectBlocklists, addBlockList, renderBlockRows, setBatch, appendBatch };
+export { renderCycle, guard, loadState, searchCandidate, searchBanned, fillSettingsForm, collectBlocklists, addBlockList, renderBlockRows, setBatch, appendBatch, dropCandidate, restoreCandidate, dropBanned, restoreBanned };
 // ── test seam (harmless in a browser) ───────────────────────────────────────────────────────────────────────────────────
 // The SSE wiring runs once at module init and `es` is a const binding, so a Node harness that imports this file twice gets
 // the cached instance — its EventSource belongs to the first DOM shim — and cannot reach the second one's handlers. This

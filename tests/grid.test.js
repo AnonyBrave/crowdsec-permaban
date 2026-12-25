@@ -428,3 +428,54 @@ test('Grid_CardsAndSettingsFormFollowTheStateSnapshot', () => {
   app.renderCycle({ ...snapshot(), autoBansTotal: undefined });   // an older snapshot with no total falls back to this cycle
   assert.equal(String(els.statIssuedTotal.textContent), '1');
 });
+
+// Optimistic row removal: a ban/unban click drops the row from the grid the instant it lands — state, painted window
+// and pager counter together — instead of waiting for the server round trip (ban POST + a full cycle) to confirm it.
+// A failed request hands the row back, and a cycle that arrived over SSE in between never duplicates it. Driven
+// through the exports, exactly like the window helpers: no button DOM exists in this shim.
+test('Grid_OptimisticRowRemovalAndRestore', () => {
+  app.renderCycle(snapshot());
+  type('candidatesGrid', '');   // earlier tests in this file may leave a filter in the box — start from the full grid
+  type('bannedGrid', '');
+  app.setBatch('candidatesGrid', 25);
+  app.setBatch('bannedGrid', 25);
+
+  // Candidates: whatever sort the previous tests left active, the drop removes exactly that row and keeps the rest in order.
+  const before = shown('candidatesGrid');
+  assert.equal(before.length, 4);
+  const dropped = app.dropCandidate('8.8.8.8');
+  assert.ok(dropped && dropped.row.ip === '8.8.8.8', 'dropCandidate hands back the removed row');
+  assert.deepEqual(shown('candidatesGrid'), before.filter((ip) => ip !== '8.8.8.8'), 'the row leaves the painted window at once');
+  assert.ok(/<span class="pg-range">Loaded 1–3 sur 3<\/span>/.test(els.candidatePager.innerHTML),
+    `the pager counts the loaded window minus the dropped row: ${els.candidatePager.innerHTML}`);
+  assert.equal(app.dropCandidate('1.2.3.4'), null, 'an ip that is not in the list drops nothing');
+  assert.deepEqual(shown('candidatesGrid'), before.filter((ip) => ip !== '8.8.8.8'), 'a failed drop changes nothing');
+
+  app.restoreCandidate(dropped);
+  assert.deepEqual(shown('candidatesGrid'), before, 'the failed request puts the row back, in its sorted place');
+  app.restoreCandidate(dropped);   // a second restore (e.g. a cycle landed over SSE in between) must not duplicate the row
+  assert.deepEqual(shown('candidatesGrid'), before, 'restoring twice never duplicates the row');
+
+  // The last candidate dropped repaints the grid into its empty state, and one restored row brings it back.
+  for (const r of CAND) app.dropCandidate(r.ip);
+  assert.deepEqual(shown('candidatesGrid'), [], 'every row dropped: the window is empty');
+  assert.ok(/sur 0/.test(els.candidatePager.innerHTML), 'the pager counts zero');
+  app.restoreCandidate(dropped);
+  assert.deepEqual(shown('candidatesGrid'), ['8.8.8.8'], 'the grid repaints from the single restored row');
+
+  // Banned: same contract, keyed by decision id (id 12 = 8.8.8.8).
+  const beforeB = shown('bannedGrid');
+  assert.equal(beforeB.length, 3);
+  const droppedB = app.dropBanned(12);
+  assert.ok(droppedB && droppedB.row.id === 12, 'dropBanned hands back the removed row');
+  assert.deepEqual(shown('bannedGrid'), beforeB.filter((ip) => ip !== '8.8.8.8'), 'the banned row leaves the window at once');
+  assert.ok(/<span class="pg-range">Loaded 1–2 sur 2<\/span>/.test(els.bannedPager.innerHTML),
+    `the banned pager counts the loaded window minus the dropped row: ${els.bannedPager.innerHTML}`);
+  app.restoreBanned(droppedB);
+  assert.deepEqual(shown('bannedGrid'), beforeB, 'the failed unban puts the row back');
+  app.restoreBanned(droppedB);
+  assert.deepEqual(shown('bannedGrid'), beforeB, 'no duplicate on a double restore');
+
+  // Leave the shared grid state where the next reader expects it.
+  app.renderCycle(snapshot());
+});
