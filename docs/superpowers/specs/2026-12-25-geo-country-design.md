@@ -50,8 +50,8 @@ Two changes requested together:
     the current month, download `https://download.db-ip.com/free/dbip-country-lite-<YYYY>-<MM>.csv.gz`;
     on 404/failure fall back to the previous month; on total failure keep using the existing
     cache (or none). Built-in `fetch` + `zlib.gunzipSync`, no dependencies.
-  - Parse: columns are start_ip, end_ip, continent_code, continent_name, country_iso,
-    eu_membership, country_name. Build bounds arrays sorted by start, binary-search
+  - Parse: the free Lite CSV has 3 columns — ip_start, ip_end, country (e.g.
+    `8.8.8.0,8.8.8.255,US`). Build bounds arrays sorted by start, binary-search
     `lookup(ip) → 'FR' | ''`. Uniform BigInt encoding for IPv4 and IPv6 (one code path;
     node has no built-in IP parser, so a small one ships here).
   - A bad dataset never throws into the pipeline: malformed rows are skipped, a whole-file
