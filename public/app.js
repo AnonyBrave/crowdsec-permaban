@@ -2,7 +2,7 @@
 // viewer, hand-drawn SVG charts (no chart library), CSV/JSON export links. Zero dependencies, loaded as an ES module.
 import { sortRows, filterRows } from './sort.js';
 import { sparkBars, barWidthPct, shortScenario } from './charts.js';
-import { loadLayout, saveLayout, defaultLayout, mergeOrder, clampWidth, applyWidthsToColgroup, COL_DEFAULTS, LAYOUT_KEY } from './layout.js';
+import { loadLayout, saveLayout, resetLayout, defaultLayout, mergeOrder, clampWidth, applyWidthsToColgroup, CARD_DEFAULTS, COL_DEFAULTS, LAYOUT_KEY } from './layout.js';
 
 const $ = (id) => document.getElementById(id);
 const nf = new Intl.NumberFormat('en-US');
@@ -237,6 +237,125 @@ function wireColumnResize(name) {
   }
 }
 
+// Column drag-reorder (the plan's "drag-to-reorder" half of the column gesture; the resize grip covers the
+// other half): press a header body — a grip press never bubbles here — move past 4px, and the column lands
+// between the sibling headers whose midpoints bracket the pointer. Commit is setLayoutColumns (rows) +
+// applyHeaderOrder (the <th> nodes move with the gesture, as setLayoutColumns' comment promises); the click
+// a browser still fires on release is swallowed through `swallowSort` so a drag can never sort as well.
+const swallowSort = new Set();
+function wireColumnDrag(name) {
+  if (typeof document.querySelector !== 'function') return;   // offline shim: no real headers to drag
+  for (const th of document.querySelectorAll(`#${name} th[data-key]`)) {
+    let startX = 0, dragging = false, moved = false;
+    th.addEventListener('pointerdown', (e) => {
+      dragging = true; moved = false; startX = e.clientX;
+      if (th.setPointerCapture) th.setPointerCapture(e.pointerId);   // keep move/up on the header across the drag
+    });
+    th.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      if (!moved && Math.abs(e.clientX - startX) < 4) return;   // still under the threshold: a sort click
+      moved = true;
+      document.body.style.userSelect = 'none';
+    });
+    th.addEventListener('pointerup', (e) => {
+      if (!dragging) return;
+      dragging = false;
+      document.body.style.userSelect = '';
+      if (!moved) return;
+      // Drop index from the sibling headers' midpoints: the dragged column lands before the first midpoint past the pointer.
+      const sibs = [...document.querySelectorAll(`#${name} th[data-key]`)];
+      const keys = sibs.map((t) => t.dataset.key);
+      const before = sibs.find((t) => {
+        if (t === th) return false;
+        const r = t.getBoundingClientRect();
+        return e.clientX < r.left + r.width / 2;
+      });
+      keys.splice(keys.indexOf(th.dataset.key), 1);
+      if (before) keys.splice(keys.indexOf(before.dataset.key), 0, th.dataset.key);
+      else keys.push(th.dataset.key);
+      setLayoutColumns(name, keys);
+      applyHeaderOrder(name);
+      swallowSort.add(th);
+    });
+    th.addEventListener('pointercancel', () => { dragging = false; document.body.style.userSelect = ''; });
+  }
+}
+
+// ── dashboard cards: the KPI strip and the chart row reorder by data-card key, same persisted layout ────
+// The full-width sparkline card sits outside both containers and carries no data-card, so it never moves.
+function applyDashboardOrder() {
+  if (typeof document.querySelector !== 'function') return;   // the offline shim's document has no querySelector at all
+  for (const [sel, order] of [['.kpis.wide', layoutState.dashboard.kpis], ['.charts', layoutState.dashboard.charts]]) {
+    const host = document.querySelector(sel);
+    if (!host) continue;
+    for (const key of order) {
+      const el = host.querySelector(`[data-card="${key}"]`);
+      if (el) host.appendChild(el);   // appending an existing node moves it: the loop ends in the saved order
+    }
+  }
+}
+function setDashboardOrder(container, order) {
+  layoutState.dashboard[container] = mergeOrder(order, CARD_DEFAULTS[container]);
+  persistLayout();
+  applyDashboardOrder();
+}
+function resetLayoutAll() {
+  try { resetLayout((k) => localStorage.removeItem(k)); } catch {}
+  layoutState = defaultLayout();
+  persistLayout();
+  renderGrid('candidatesGrid');
+  renderGrid('bannedGrid');
+  applyHeaderOrder('candidatesGrid');
+  applyHeaderOrder('bannedGrid');
+  applyColgroup('candidatesGrid');   // widths are empty again: colgroup + .fixed go away, tables back to auto
+  applyColgroup('bannedGrid');
+  applyDashboardOrder();
+}
+
+// Card drag-reorder: press a card, move past 4px, drop between siblings by their horizontal midpoints.
+// A press that lands on a link or button inside a card never starts a drag (the raw-history download stays
+// clickable), and the sparkline card carries no data-card, so it is neither dragged nor dropped.
+function wireCardDrag(sel) {
+  if (typeof document.querySelector !== 'function') return;   // offline shim: no real nodes to drag
+  const host = document.querySelector(sel);
+  if (!host) return;
+  let card = null, startX = 0, moved = false;
+  host.addEventListener('pointerdown', (e) => {
+    const el = e.target && e.target.closest ? e.target.closest('[data-card]') : null;
+    if (!el || el.parentNode !== host) return;
+    if (e.target.closest && e.target.closest('a, button')) return;   // the card's links and buttons stay clickable
+    card = el; moved = false; startX = e.clientX;
+  });
+  host.addEventListener('pointermove', (e) => {
+    if (!card) return;
+    if (!moved) {
+      if (Math.abs(e.clientX - startX) < 4) return;   // under the threshold: still a click, not a drag
+      moved = true;
+      document.body.style.userSelect = 'none';
+    }
+  });
+  host.addEventListener('pointerup', (e) => {
+    if (!card) return;
+    const dragged = card, wasMoved = moved;
+    card = null;
+    document.body.style.userSelect = '';
+    if (!wasMoved) return;
+    // Drop index from the siblings' midpoints: the dragged card lands before the first midpoint past the pointer.
+    const sibs = [...host.querySelectorAll('[data-card]')];
+    const keys = sibs.map((el) => el.dataset.card);
+    const before = sibs.find((el) => {
+      if (el === dragged) return false;
+      const r = el.getBoundingClientRect();
+      return e.clientX < r.left + r.width / 2;
+    });
+    keys.splice(keys.indexOf(dragged.dataset.card), 1);
+    if (before) keys.splice(keys.indexOf(before.dataset.card), 0, dragged.dataset.card);
+    else keys.push(dragged.dataset.card);
+    setDashboardOrder(sel === '.kpis.wide' ? 'kpis' : 'charts', keys);
+  });
+  host.addEventListener('pointercancel', () => { card = null; document.body.style.userSelect = ''; });
+}
+
 // ── state + stream ───────────────────────────────────────────────────
 async function loadState() {
   let s;
@@ -438,6 +557,7 @@ for (const name of Object.keys(grids)) {
     const label = th.textContent;   // headers are static: wrap once, then listen
     th.innerHTML = `<span>${label}</span><span class="ind"></span>`;
     th.addEventListener('click', () => {
+      if (swallowSort.delete(th)) return;   // a column drag that moved ends with a click the browser still fires — it must not sort
       const g = grids[name];
       if (g.key === th.dataset.key) g.dir = -g.dir;
       else { g.key = th.dataset.key; g.dir = th.hasAttribute('data-numeric') ? -1 : 1; }   // numbers start high-first, text low-first
@@ -447,6 +567,7 @@ for (const name of Object.keys(grids)) {
   applyHeaderOrder(name);   // headers sit in the saved order from the first paint
   applyColgroup(name);      // saved widths re-apply on load (no-op under the shim)
   wireColumnResize(name);   // browser-only grip; the shim's document has no createElement
+  wireColumnDrag(name);    // header drag-reorder; the querySelector guard keeps the shim a no-op
 
   $(grids[name].filter).addEventListener('input', () => {
     grids[name].text = $(grids[name].filter).value;
@@ -477,6 +598,11 @@ for (const name of Object.keys(grids)) {
     }, { rootMargin: '200px 0px' }).observe(sent);
   }
 }
+
+applyDashboardOrder();      // cards sit in the saved order from the first paint
+wireCardDrag('.kpis.wide');
+wireCardDrag('.charts');
+$('layoutResetBtn').addEventListener('click', () => resetLayoutAll());
 
 // ── rendering ────────────────────────────────────────────────────────
 // A crashing section must not take the rest of the page down with it: an unimported name, a shape change in a snapshot —
@@ -881,7 +1007,7 @@ loadState();
 // the optimistic ban/unban row removal, and now the dedicated Blocklists tab rows (+ Add list / collect). `loadState` is exported too: a fresh page must paint from `/api/state` alone (no SSE frame,
 // no "Refresh now" click) — including fillSettingsForm painting the working rows from `/api/state` settings.
 // The page itself loads app.js as an ES module and ignores these; zero dependencies stay.
-export { renderCycle, guard, loadState, searchCandidate, searchBanned, fillSettingsForm, collectBlocklists, addBlockList, renderBlockRows, setBatch, appendBatch, dropCandidate, restoreCandidate, dropBanned, restoreBanned, setLayoutColumns, setWidth, resetColumnWidths, colgroupMarkup, getLayoutState };
+export { renderCycle, guard, loadState, searchCandidate, searchBanned, fillSettingsForm, collectBlocklists, addBlockList, renderBlockRows, setBatch, appendBatch, dropCandidate, restoreCandidate, dropBanned, restoreBanned, setLayoutColumns, setWidth, resetColumnWidths, colgroupMarkup, getLayoutState, setDashboardOrder, resetLayoutAll, applyDashboardOrder };
 // ── test seam (harmless in a browser) ───────────────────────────────────────────────────────────────────────────────────
 // The SSE wiring runs once at module init and `es` is a const binding, so a Node harness that imports this file twice gets
 // the cached instance — its EventSource belongs to the first DOM shim — and cannot reach the second one's handlers. This

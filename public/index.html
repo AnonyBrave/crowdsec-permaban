@@ -34,6 +34,8 @@
         <button id="themeDark" data-theme-choice="dark" role="radio" aria-checked="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg><span>Mode sombre</span></button>
       </div>
 
+      <button id="layoutResetBtn" class="ghost-btn" title="Restore the default column and card layout">Reset layout</button>
+
       <div class="lastcard">
         <p class="lbl">Last cycle — LAST UPDATE</p>
         <p id="lastAt" class="mono">— (page just loaded)</p>
@@ -59,21 +61,21 @@
     <!-- ── Dashboard ─────────────────────────────────────────────── -->
     <section id="view-dashboard" class="view active">
       <div class="kpis wide">
-        <div class="card kpi"><span class="chip sky"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M8 8h8"/><path d="M8 12h8"/><path d="M8 16h5"/></svg></span>
+        <div class="card kpi" data-card="events"><span class="chip sky"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M8 8h8"/><path d="M8 12h8"/><path d="M8 16h5"/></svg></span>
           <p class="klab">Events stored</p><div class="big" id="statTotal">0</div>
           <div class="hint muted"><a class="dl" href="/export/events.ndjson" download title="Full JSON of every stored event, one object per line"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>Download raw history (NDJSON)</a></div></div>
 
-        <div class="card kpi"><span class="chip amber"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 1 4.33 1 7.66-1a1 1 0 0 1 .67.01C20 4.5 22 6 22 9v4a1 1 0 0 1-1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg></span>
+        <div class="card kpi" data-card="candidates"><span class="chip amber"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 1 4.33 1 7.66-1a1 1 0 0 1 .67.01C20 4.5 22 6 22 9v4a1 1 0 0 1-1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg></span>
           <p class="klab">Candidates</p><div class="big" id="statCandidates">0</div></div>
 
-        <div class="card kpi"><span class="chip red"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 12-8.5 8.5c-.963.963-2.5.963-3.46 0a2.57 2.57 0 0 1 0-3.5L12 8"/><path d="m17 14 4 4"/><path d="m8 11 4 4"/><path d="m19 6 2-2"/><path d="m4 2 2 2"/></svg></span>
+        <div class="card kpi" data-card="banned"><span class="chip red"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 12-8.5 8.5c-.963.963-2.5.963-3.46 0a2.57 2.57 0 0 1 0-3.5L12 8"/><path d="m17 14 4 4"/><path d="m8 11 4 4"/><path d="m19 6 2-2"/><path d="m4 2 2 2"/></svg></span>
           <p class="klab">Active bans</p><div class="big" id="statBanned">0</div></div>
 
-        <div class="card kpi"><span class="chip green"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74 3 3 0 0 1-4.2-4.2A6 6 0 0 0 8.5 15 3 3 0 0 1 9 9a4.5 4.5 0 0 1 1.7.2L14 6l-2.75-.2A1.5 1.5 0 0 0 10 4a8 8 0 0 0 .5 3 9 9 0 0 0 6.5 5"/><path d="M14 12h8v8.5"/></svg></span>
+        <div class="card kpi" data-card="issued"><span class="chip green"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74 3 3 0 0 1-4.2-4.2A6 6 0 0 0 8.5 15 3 3 0 0 1 9 9a4.5 4.5 0 0 1 1.7.2L14 6l-2.75-.2A1.5 1.5 0 0 0 10 4a8 8 0 0 0 .5 3 9 9 0 0 0 6.5 5"/><path d="M14 12h8v8.5"/></svg></span>
           <p class="klab">Auto-bans issued</p><div class="big" id="statIssuedTotal">0</div>
           <div class="hint muted">this cycle: <span id="statIssued">0</span></div></div>
 
-        <div class="card kpi"><span class="chip sky2"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h6"/><path d="M3 3.5h18l-2 2-2-2-2 2-2-2-2 2-2-2-2 2z"/><path d="m7 12 4 4 9-9"/></svg></span>
+        <div class="card kpi" data-card="blocklist"><span class="chip sky2"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h6"/><path d="M3 3.5h18l-2 2-2-2-2 2-2-2-2 2-2-2-2 2z"/><path d="m7 12 4 4 9-9"/></svg></span>
           <p class="klab">Blocklist bans</p><div class="big" id="statBlockTotal">0</div>
           <div class="hint muted">added <span id="statBlockAdded">0</span> · unbanned <span id="statBlockUnbanned">0</span></div></div>
       </div>
@@ -84,17 +86,17 @@
       </div>
 
       <div class="charts">
-        <div class="chart card">
+        <div class="chart card" data-card="recidivism">
           <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15.759 6.68A9 9 0 1 0 23 13h-7z"/><circle cx="16" cy="4" r="2"/></svg>Recidivism among banned IPs</h3>
           <svg id="donut" viewBox="0 0 240 150" preserveAspectRatio="xMidYMid meet"></svg>
           <div class="legend"><span id="donutLegend"></span></div>
         </div>
 
-        <div class="chart card">
+        <div class="chart card" data-card="scenarios">
           <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4h15"/><path d="M7 12h15"/><path d="M7 20h15"/><circle cx="3.8" cy="4" r=".8"/><circle cx="3.8" cy="12" r=".8"/><circle cx="3.8" cy="20" r=".8"/></svg>Top scenarios (events)</h3><div id="topScenarios"></div>
         </div>
 
-        <div class="chart card">
+        <div class="chart card" data-card="countries">
           <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M5.89 7h9.6"/><path d="M5.92 17h9.4"/><path d="m7.4 19-3 3"/><path d="m10 12v8a1 1 0 0 1-1 1"/><path d="M15 4v8a1 1 0 0 1 1 1"/></svg>Top countries (events / banned IPs)</h3><div id="topCountries"></div>
         </div>
       </div>

@@ -350,3 +350,53 @@ test('Ui_ThemeSelectorsMatchTheAttributeApplyThemeWrites', () => {
   assert.ok(/\.seg3 button:hover\s*\{[^}]*background:\s*none/.test(css),
     'the sidebar hover rule wins over the selected theme segment, so hovering it hides the choice');
 });
+
+// ── layout reorganization, task 4: dashboard card keys + the reset control ─────────────────────────────
+// Static pairs first (page ↔ scripts), then the one state seam: app.js booted under a compact shim — no
+// querySelector, no createElement, EventSource/fetch stubs — which is exactly the guard set the dashboard
+// code must survive. tests/grid.test.js and render.test.js carry the fuller shims for the grids.
+test('Ui_DashboardCardsCarryDataCardKeys', () => {
+  const kpis = [...html.matchAll(/<div class="card kpi" data-card="(\w+)">/g)].map((m) => m[1]);
+  assert.deepEqual(kpis, ['events', 'candidates', 'banned', 'issued', 'blocklist'],
+    'the 5 KPI cards carry their data-card keys in document order');
+  const charts = [...html.matchAll(/<div class="chart card" data-card="(\w+)">/g)].map((m) => m[1]);
+  assert.deepEqual(charts, ['recidivism', 'scenarios', 'countries'],
+    'the 3 chart cards carry their data-card keys in document order');
+  // The full-width sparkline card stays anchored: it is dragged by nothing and moves by nothing.
+  const fullTag = /<div class="chart card chart-full"[^>]*>/.exec(html);
+  assert.ok(fullTag, 'the sparkline card opening div is gone from the page');
+  assert.ok(!fullTag[0].includes('data-card'), 'the sparkline card must carry no data-card — it never moves');
+});
+
+test('Ui_LayoutResetButtonWired', () => {
+  assert.ok(/<button id="layoutResetBtn"/.test(html), 'index.html has no #layoutResetBtn');
+  const foot = html.slice(html.indexOf('<footer class="side-foot">'), html.indexOf('</footer>'));
+  assert.ok(foot.includes('id="layoutResetBtn"'), 'the reset button must sit inside .side-foot, below the theme radiogroup');
+  assert.ok(/export \{[^}]*resetLayoutAll/.test(appjs), 'resetLayoutAll is not exported');
+  assert.ok(appjs.includes("$('layoutResetBtn').addEventListener('click'"), 'the reset button is not wired to resetLayoutAll');
+  assert.ok(appjs.includes('resetLayout((k) => localStorage.removeItem(k))'), 'reset does not clear the storage key');
+  assert.ok(read(path.join(PUBLIC, 'layout.js')).includes("'permaban.layout.v1'"), 'the layout storage key is not permaban.layout.v1');
+});
+
+test('Ui_DashboardOrderMerge', async () => {
+  // Boot app.js under the compact shim: module init must survive a document without querySelector.
+  const els = new Map();
+  const fake = (id) => {
+    if (!els.has(id)) els.set(id, { id, dataset: {}, style: {}, innerHTML: '', textContent: '',
+      classList: { add() {}, remove() {} }, listeners: {},
+      addEventListener(t, fn) { this.listeners[t] = fn; }, hasAttribute: () => false,
+      setAttribute() {}, removeAttribute() {} });
+    return els.get(id);
+  };
+  globalThis.document = { getElementById: fake, querySelectorAll: () => [], addEventListener() {} };
+  globalThis.EventSource = class { addEventListener() {} };
+  globalThis.fetch = async () => { throw new Error('offline'); };
+  const app = await import(new URL('../public/app.js', import.meta.url).href);
+
+  // A partial drag order merges with the defaults: the dragged keys lead, missing keys land at their default position.
+  app.setDashboardOrder('kpis', ['banned', 'events']);
+  assert.deepEqual(app.getLayoutState().dashboard.kpis, ['banned', 'events', 'candidates', 'issued', 'blocklist'],
+    'setDashboardOrder merges the dragged order with the card defaults');
+  app.setDashboardOrder('kpis', ['events', 'candidates', 'banned', 'issued', 'blocklist']);   // leave the defaults behind
+  app.applyDashboardOrder();   // shim: the querySelector guard makes it a no-op — the point is that it does not throw
+});

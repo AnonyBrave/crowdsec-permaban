@@ -114,6 +114,8 @@ html[data-theme="light"] .seg3 button[aria-checked="true"]:hover, html[data-them
 .lastcard { background: var(--soft); border-radius: var(--radius); padding: 12px; }
 .lastcard .lbl { margin:0; font-size:11px; text-transform:uppercase; letter-spacing:.06em; font-weight:700; color:var(--muted); }
 .lastcard .mono { margin:5px 0 0; font-size:12.5px; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ghost-btn { border:0; background:none; padding:2px 0; font-size:12px; color:var(--muted); cursor:pointer; text-align:left; }
+.ghost-btn:hover { color:var(--accent); }
 
 /* ── sticky page header + banner strip (reference top bar h-16) ─────── */
 #topbar { grid-area: top; position:sticky; top:0; z-index:30; height:64px; display:flex; align-items:center; gap:16px;
@@ -211,6 +213,8 @@ table.grid td { padding:10px 16px; border-top:1px solid var(--line); font-size:1
 table.grid.fixed { table-layout:fixed; }
 table.grid.fixed td { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .col-resize { position:absolute; top:0; right:0; width:6px; height:100%; cursor:col-resize; touch-action:none; }
+/* touch on a header: vertical page scroll stays native, the horizontal pan becomes the column drag */
+table.grid th[data-key]{touch-action:pan-y}
 table.grid tr:hover td{ background:rgba(148,163,184,.07);} 
 td.num{ text-align:right; font-variant-numeric:tabular-nums;} th[data-numeric]{text-align:left} .actions{text-align:right}
 .ind{font-size:12px;color:var(--accent)}
