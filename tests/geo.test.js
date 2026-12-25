@@ -1,7 +1,12 @@
-// core/geo.js tests: CSV parsing + binary-search lookup for the DB-IP country dataset.
+// core/geo.js tests: CSV parsing + binary-search lookup for the DB-IP country dataset,
+// plus the GeoCountry download/cache wrapper (every fetch offline through an injected fetcher).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ipToNumber, parseGeoCsv } from '../core/geo.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { GeoCountry, ipToNumber, parseGeoCsv } from '../core/geo.js';
 
 const CSV = [
   '1.0.0.0,1.0.0.255,US',
@@ -58,4 +63,110 @@ test('Geo_IpToNumber_Types', () => {
   assert.equal(ipToNumber('nope'), null);
   assert.equal(ipToNumber(''), null);
   assert.equal(ipToNumber(null), null);
+});
+
+// --- GeoCountry: download, cache, staleness — every test stays offline through an injected fetcher.
+
+const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'perma-geo-'));
+const monthOf = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+const NOW = new Date();
+const CUR = monthOf(NOW);
+const PREV = monthOf(new Date(NOW.getFullYear(), NOW.getMonth() - 1, 1));
+const cacheFile = (dir, ym) => path.join(dir, 'geo', `dbip-country-lite-${ym}.csv.gz`);
+const downloadUrl = (ym) => `https://download.db-ip.com/free/dbip-country-lite-${ym}.csv.gz`;
+
+/// Fake fetcher recording every URL it is called with; `respond(url, callNo)` decides the outcome.
+/// A successful answer mimics the fetch Response shape the real `fetch` gives (ok + arrayBuffer).
+function recordingFetcher(respond) {
+  const calls = [];
+  const fetcher = async (url) => {
+    calls.push(url);
+    return respond(url, calls.length);
+  };
+  return { calls, fetcher };
+}
+const gzipResponse = () => {
+  const gz = zlib.gzipSync(CSV);
+  return { ok: true, arrayBuffer: async () => gz.buffer.slice(gz.byteOffset, gz.byteOffset + gz.byteLength) };
+};
+const noNetwork = () => Promise.reject(new Error('no network in tests'));
+
+test('Geo_Ensure_DownloadsCurrentMonthIntoCache', async () => {
+  const dir = tempDir();
+  const { calls, fetcher } = recordingFetcher(() => gzipResponse());
+  const geo = new GeoCountry(dir, fetcher);
+  await geo.ensure();
+  assert.equal(geo.lookup('8.8.8.8'), 'US');
+  assert.ok(fs.existsSync(cacheFile(dir, CUR)), 'current-month cache file written under <dir>/geo/');
+  assert.deepEqual(calls, [downloadUrl(CUR)], 'exactly one fetch, for the current month');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Geo_Ensure_CurrentMonthCacheSkipsFetch', async () => {
+  const dir = tempDir();
+  fs.mkdirSync(path.join(dir, 'geo'), { recursive: true });
+  fs.writeFileSync(cacheFile(dir, CUR), zlib.gzipSync(CSV));
+  const { calls, fetcher } = recordingFetcher(noNetwork);   // any fetch would fail the test
+  const geo = new GeoCountry(dir, fetcher);
+  await geo.ensure();
+  assert.equal(calls.length, 0, 'a fresh cache is never re-downloaded');
+  assert.equal(geo.lookup('8.8.8.100'), 'US');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Geo_Ensure_StaleCacheTriggersCurrentMonthDownload', async () => {
+  const dir = tempDir();
+  fs.mkdirSync(path.join(dir, 'geo'), { recursive: true });
+  fs.writeFileSync(cacheFile(dir, PREV), zlib.gzipSync(CSV));
+  const { calls, fetcher } = recordingFetcher(() => gzipResponse());
+  const geo = new GeoCountry(dir, fetcher);
+  await geo.ensure();
+  assert.deepEqual(calls, [downloadUrl(CUR)], 'stale month → fetch the current one');
+  assert.equal(geo.lookup('1.0.0.1'), 'US');
+  assert.ok(fs.existsSync(cacheFile(dir, CUR)), 'the fresh month is cached');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Geo_Ensure_CurrentMonthFetchFailureFallsBackToPreviousMonth', async () => {
+  const dir = tempDir();
+  const { calls, fetcher } = recordingFetcher((url, n) => (n === 1 ? noNetwork() : gzipResponse()));
+  const geo = new GeoCountry(dir, fetcher);
+  await geo.ensure();
+  assert.deepEqual(calls, [downloadUrl(CUR), downloadUrl(PREV)], 'current month first, then the fallback');
+  assert.equal(geo.lookup('8.8.8.8'), 'US');
+  assert.ok(fs.existsSync(cacheFile(dir, PREV)), 'the fallback month is cached too');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Geo_Ensure_AllFetchesFailWithoutCache_ResolvesWithEmptyLookup', async () => {
+  const dir = tempDir();
+  const { calls, fetcher } = recordingFetcher(noNetwork);
+  const geo = new GeoCountry(dir, fetcher);
+  assert.equal(geo.lookup('8.8.8.8'), '', 'before ensure() there is no index — lookup degrades to ""');
+  await geo.ensure();                                        // must resolve, never reject
+  assert.equal(calls.length, 2, 'both the current and the previous month were tried');
+  assert.equal(geo.lookup('8.8.8.8'), '');
+  assert.equal(geo.lookup('2001:db8::1'), '');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Geo_Ensure_CorruptCurrentMonthCacheIsNotTrusted', async () => {
+  const dir = tempDir();
+  fs.mkdirSync(path.join(dir, 'geo'), { recursive: true });
+  fs.writeFileSync(cacheFile(dir, CUR), Buffer.from('this is garbage, not gzip'));
+  const { fetcher } = recordingFetcher(noNetwork);
+  const geo = new GeoCountry(dir, fetcher);
+  await geo.ensure();                                        // corrupt file + no network: must still resolve
+  assert.equal(geo.lookup('8.8.8.8'), '', 'a corrupt cache file is never parsed as country data');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Geo_Ensure_MemoisesConcurrentCalls', async () => {
+  const dir = tempDir();
+  const { calls, fetcher } = recordingFetcher(() => gzipResponse());
+  const geo = new GeoCountry(dir, fetcher);
+  await Promise.all([geo.ensure(), geo.ensure(), geo.ensure()]);
+  assert.equal(calls.length, 1, 'concurrent ensure() calls share one download');
+  assert.equal(geo.lookup('8.8.8.8'), 'US');
+  fs.rmSync(dir, { recursive: true, force: true });
 });

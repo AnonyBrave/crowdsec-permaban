@@ -2,6 +2,11 @@
 // Parses the CSV into two sorted bounds arrays — IPv4 bounds as Number (uint32, exact in a
 // double), IPv6 bounds as BigInt — and looks an IP up by binary search. Malformed rows are
 // skipped so a dirty dataset degrades to "no country" instead of poisoning the pipeline.
+// IP geolocation data: DB-IP IP to Country Lite (https://db-ip.com), © DB-IP.com, CC BY 4.0.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
 
 const V4_OCTET = /^\d{1,3}$/;
 const V6_GROUP = /^[0-9a-fA-F]{1,4}$/;
@@ -93,4 +98,107 @@ export function parseGeoCsv(text) {
       return n <= arr[found].end ? arr[found].cc : '';   // … accepted when n ≤ end
     },
   };
+}
+
+// --- GeoCountry: the download/cache wrapper around the dataset above. ---
+
+const DBIP_URL = (ym) => `https://download.db-ip.com/free/dbip-country-lite-${ym}.csv.gz`;
+const CACHE_NAME = (ym) => `dbip-country-lite-${ym}.csv.gz`;
+const CACHE_FILE = /^dbip-country-lite-(\d{4}-\d{2})\.csv\.gz$/;
+
+function monthOf(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+/// Downloads the monthly DB-IP dataset into `<dir>/geo/` when it is missing or stale, parses the
+/// chosen file once, and answers `lookup(ip)` synchronously. Every failure degrades to "no
+/// dataset" (`lookup` → `''`): a corrupt or absent cache is never trusted and never thrown into
+/// the pipeline. `fetcher` defaults to the global `fetch`; tests inject their own.
+export class GeoCountry {
+  constructor(dir, fetcher = fetch) {
+    this.dir = dir;
+    this.fetcher = fetcher;
+    this.index = null;          // parseGeoCsv result of the chosen file, set by ensure()
+    this._ensuring = null;      // memoised promise: concurrent/repeat ensure() calls share one run
+  }
+
+  /// Resolve the dataset. Memoised — the download/parse runs at most once per instance, and
+  /// concurrent callers share the single promise. Never rejects: any failure leaves `index` null.
+  async ensure() {
+    if (!this._ensuring) this._ensuring = this._resolve().catch(() => {});
+    return this._ensuring;
+  }
+
+  /// Synchronous, never throws: '' until ensure() landed a parsable index.
+  lookup(ip) {
+    return this.index ? this.index.lookup(ip) : '';
+  }
+
+  async _resolve() {
+    const now = new Date();
+    const current = monthOf(now);
+    const previous = monthOf(new Date(now.getFullYear(), now.getMonth() - 1, 1));
+    const cached = this._cachedMonths();                    // newest first
+    const best = cached[0];
+    if (best && best.month === current) {
+      const index = this._tryParse(best.path);
+      if (index) { this.index = index; return; }
+      // The current-month cache is corrupt — do not trust it, fall through to a download.
+    }
+    if (!best || best.month <= current) {
+      // Nothing usable at the current month: try downloading it, then the previous month as a
+      // fallback (DB-IP publishes monthly; the previous release is the safe stale copy).
+      for (const ym of [current, previous]) {
+        const index = await this._download(ym).catch(() => null);
+        if (index) { this.index = index; return; }
+      }
+      // Both downloads failed: keep whatever cache exists — a stale dataset beats no dataset.
+    }
+    for (const file of cached) {
+      const index = this._tryParse(file.path);
+      if (index) { this.index = index; return; }
+    }
+    this.index = null;                                      // no usable dataset — lookups stay ''
+  }
+
+  /// Cache files under `<dir>/geo/` named `dbip-country-lite-YYYY-MM.csv.gz`, newest month first.
+  /// An unreadable directory simply means "no cache".
+  _cachedMonths() {
+    const geoDir = path.join(this.dir, 'geo');
+    let names;
+    try { names = fs.readdirSync(geoDir); } catch { return []; }
+    const out = [];
+    for (const name of names) {
+      const m = name.match(CACHE_FILE);
+      if (m) out.push({ month: m[1], path: path.join(geoDir, name) });
+    }
+    out.sort((a, b) => (a.month < b.month ? 1 : -1));       // 'YYYY-MM' string order is chronological
+    return out;
+  }
+
+  /// gunzip + parse a cached file; null when it is unreadable or not valid gzip (never trusted).
+  _tryParse(file) {
+    try {
+      return parseGeoCsv(zlib.gunzipSync(fs.readFileSync(file)).toString('utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  /// Fetch one month, validate it (gunzip + parseGeoCsv), then cache it via tmp-file + rename so
+  /// a half-written file can never pose as the dataset. Throws on any failure — the caller falls
+  /// back to the next month or the existing cache.
+  async _download(ym) {
+    const resp = await this.fetcher(DBIP_URL(ym));
+    if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${ym}`);
+    const bytes = Buffer.from(await resp.arrayBuffer());
+    const index = parseGeoCsv(zlib.gunzipSync(bytes).toString('utf8'));
+    const geoDir = path.join(this.dir, 'geo');
+    fs.mkdirSync(geoDir, { recursive: true });
+    const final = path.join(geoDir, CACHE_NAME(ym));
+    const tmp = `${final}.tmp`;
+    fs.writeFileSync(tmp, bytes);
+    fs.renameSync(tmp, final);
+    return index;
+  }
 }

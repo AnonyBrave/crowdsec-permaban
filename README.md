@@ -435,6 +435,13 @@ Publishing hygiene:
   gate in front of port 8780. Bind to `127.0.0.1` locally, keep the container's published port on a trusted network,
   and put a reverse proxy (or firewall rules) in front of it if the port must be exposed — that is the setup this project runs with.
 
+## Data
+
+IP geolocation data: [DB-IP IP to Country Lite](https://db-ip.com), © DB-IP.com, licensed under CC BY 4.0. The monthly
+`dbip-country-lite-<YYYY>-<MM>.csv.gz` release is downloaded on demand and cached under the data folder's `geo/`
+subdirectory (previous month as fallback, last good copy kept); without a dataset, IP→country lookups simply return
+no country.
+
 ## Notes & limits
 
 - No tray icon, no balloon notifications: every notification becomes an activity-log line **and** a webhook
