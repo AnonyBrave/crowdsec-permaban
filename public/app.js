@@ -184,10 +184,18 @@ function applyColgroup(name) {
 
 // Column-resize grip: one 6px absolutely-positioned span on every data-key header (the sticky th is
 // already the positioning context). Drag past a 4px threshold and the table live-previews the new width;
-// pointerup commits through setWidth (clamp + persist + colgroup). A press that never exceeds the
-// threshold commits nothing and lets the native click — the sort — through; the click a browser fires
-// after a real drag is swallowed at the grip so it cannot sort as well. Double-click clears the
-// column's saved width (back to auto-fit). Pointer Events + setPointerCapture, no library, browser-only.
+// pointerup commits through setWidth (clamp + persist + colgroup). A grip click — dragged or not — never
+// bubbles to the header's sort handler, so resizing can never sort. Double-click clears the column's
+// saved width (back to auto-fit). Pointer Events + setPointerCapture, no library, browser-only.
+
+// First resize of a grid: every column's current rendered width goes into widths, so the colgroup has
+// one positional <col> per column and untouched columns keep the size they already had (spec: "you
+// personalize nothing until you personalize"). Memory-only until a commit persists it.
+function snapshotWidths(name) {
+  for (const th of document.querySelectorAll(`#${name} th[data-key]`))
+    layoutState.columns[name].widths[th.dataset.key] = Math.round(th.getBoundingClientRect().width);
+}
+
 function wireColumnResize(name) {
   if (typeof document.createElement !== 'function') return;   // offline shim: nothing real to grip
   for (const th of document.querySelectorAll(`#${name} th[data-key]`)) {
@@ -195,9 +203,9 @@ function wireColumnResize(name) {
     const grip = document.createElement('span');
     grip.className = 'col-resize';
     th.appendChild(grip);
-    let startX = 0, startW = 0, dragging = false, moved = false, swallow = false;
+    let startX = 0, startW = 0, dragging = false, moved = false;
     grip.addEventListener('pointerdown', (e) => {
-      dragging = true; moved = false; swallow = false; startX = e.clientX;
+      dragging = true; moved = false; startX = e.clientX;
       startW = th.offsetWidth || 0;
       if (grip.setPointerCapture) grip.setPointerCapture(e.pointerId);
       e.stopPropagation();   // the grip press must not reach the header's sort handler
@@ -207,6 +215,7 @@ function wireColumnResize(name) {
       const delta = e.clientX - startX;
       if (!moved && Math.abs(delta) < 4) return;   // still under the threshold: a click, not a drag
       moved = true;
+      if (Object.keys(layoutState.columns[name].widths).length === 0) snapshotWidths(name);   // first resize: every column becomes explicit so the colgroup aligns positionally
       document.body.style.userSelect = 'none';
       // Live preview: paint the dragged width into the colgroup without persisting anything yet.
       const table = $(name);
@@ -223,12 +232,11 @@ function wireColumnResize(name) {
       dragging = false;
       document.body.style.userSelect = '';
       if (moved) {
-        swallow = true;   // the click a browser fires after a drag must not also sort
         setWidth(name, key, startW + (e.clientX - startX));
       }
     });
     grip.addEventListener('pointercancel', () => { dragging = false; document.body.style.userSelect = ''; });
-    grip.addEventListener('click', (e) => { if (swallow) { e.stopPropagation(); swallow = false; } });
+    grip.addEventListener('click', (e) => e.stopPropagation());   // a grip click is never a sort — keep it from bubbling to the header
     grip.addEventListener('dblclick', () => {
       delete layoutState.columns[name].widths[key];   // double-click the grip: that column goes back to auto
       persistLayout();
@@ -324,6 +332,7 @@ function wireCardDrag(sel) {
     const el = e.target && e.target.closest ? e.target.closest('[data-card]') : null;
     if (!el || el.parentNode !== host) return;
     if (e.target.closest && e.target.closest('a, button')) return;   // the card's links and buttons stay clickable
+    if (host.setPointerCapture) host.setPointerCapture(e.pointerId);   // keep move/up on the host even if the pointer leaves the container
     card = el; moved = false; startX = e.clientX;
   });
   host.addEventListener('pointermove', (e) => {

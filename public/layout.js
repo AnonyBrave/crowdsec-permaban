@@ -104,9 +104,10 @@ export function resetLayout(remove) {
   remove(LAYOUT_KEY);
 }
 
-// One <col> per widthed column, in the current display order; columns without a saved width stay auto.
-// Empty when nothing is widthed — the caller then leaves the table on `table-layout: auto`.
+// One <col> per column in display order — the widthed ones carry their width, the rest a bare <col> —
+// because <col> maps positionally: emitting only the widthed keys would apply each width to the wrong
+// column. Empty when nothing is widthed — the caller then leaves the table on `table-layout: auto`.
 export function applyWidthsToColgroup(widths, keys) {
-  const cols = keys.filter((k) => widths[k]).map((k) => `<col style="width:${widths[k]}px"/>`);
-  return cols.length ? `<colgroup>${cols.join('')}</colgroup>` : '';
+  if (!keys.some((k) => widths[k])) return '';
+  return `<colgroup>${keys.map((k) => widths[k] ? `<col style="width:${widths[k]}px"/>` : '<col/>').join('')}</colgroup>`;
 }

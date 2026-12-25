@@ -101,9 +101,11 @@ test('Layout_ResetClearsKey', () => {
 });
 
 test('Layout_ColgroupMarkup', () => {
-  // Pinned markup: no <col> for keys absent from widths (they stay auto), in the given display order.
+  // Pinned markup: one <col> per column in display order — the widthed ones carry their width, the rest
+  // a bare <col> — because <col> maps positionally: emitting only the widthed keys would apply each
+  // width to the wrong column. Empty when nothing is widthed (the table then stays on auto layout).
   assert.equal(
     L.applyWidthsToColgroup({ ip: 320, score: 90 }, ['ip', 'country', 'score']),
-    '<colgroup><col style="width:320px"/><col style="width:90px"/></colgroup>');
+    '<colgroup><col style="width:320px"/><col/><col style="width:90px"/></colgroup>');
   assert.equal(L.applyWidthsToColgroup({}, ['ip', 'score']), '');
 });

@@ -576,8 +576,12 @@ test('Grid_SetWidthClampsAndPersists', () => {
 test('Grid_ColgroupMarkupFromWidths', () => {
   assert.equal(app.colgroupMarkup('candidatesGrid'), '', 'no widths: no colgroup markup');
   app.setWidth('candidatesGrid', 'ip', 120);
-  assert.equal(app.colgroupMarkup('candidatesGrid'), '<colgroup><col style="width:120px"/></colgroup>',
-    'one width: one col in the saved column order');
+  // One <col> per column in the saved order: the widthed one first, then a bare col for every other —
+  // <col> maps positionally, so the bare cols keep each following column aligned to its own header.
+  // candidatesGrid has 9 columns: one widthed col plus eight bare cols.
+  assert.equal(app.colgroupMarkup('candidatesGrid'),
+    '<colgroup><col style="width:120px"/><col/><col/><col/><col/><col/><col/><col/><col/></colgroup>',
+    'one width: one widthed col plus bare cols for the rest, in the saved column order');
   app.resetColumnWidths('candidatesGrid');
 });
 
