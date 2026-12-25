@@ -205,6 +205,12 @@ table.grid { width:100%; border-collapse:separate; border-spacing:0; background:
 table.grid thead th { position:sticky; top:0; z-index:3; background:var(--head); }
 table.grid th { padding:10px 16px; text-align:left; font-size:12.5px; font-weight:600; color:var(--muted); text-transform:none; white-space:nowrap; cursor:pointer;}
 table.grid td { padding:10px 16px; border-top:1px solid var(--line); font-size:13.5px; vertical-align:middle; }
+/* Column resize (layout reorganization): the sticky th doubles as the grip's positioning context, so no
+   extra position rule is needed. A drag past the 4px threshold commits a px width through a <colgroup>
+   + table-layout:fixed, and narrowed columns then clip with an ellipsis instead of wrapping taller. */
+table.grid.fixed { table-layout:fixed; }
+table.grid.fixed td { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.col-resize { position:absolute; top:0; right:0; width:6px; height:100%; cursor:col-resize; touch-action:none; }
 table.grid tr:hover td{ background:rgba(148,163,184,.07);} 
 td.num{ text-align:right; font-variant-numeric:tabular-nums;} th[data-numeric]{text-align:left} .actions{text-align:right}
 .ind{font-size:12px;color:var(--accent)}

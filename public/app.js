@@ -2,7 +2,7 @@
 // viewer, hand-drawn SVG charts (no chart library), CSV/JSON export links. Zero dependencies, loaded as an ES module.
 import { sortRows, filterRows } from './sort.js';
 import { sparkBars, barWidthPct, shortScenario } from './charts.js';
-import { loadLayout, saveLayout, defaultLayout, mergeOrder, COL_DEFAULTS, LAYOUT_KEY } from './layout.js';
+import { loadLayout, saveLayout, defaultLayout, mergeOrder, clampWidth, applyWidthsToColgroup, COL_DEFAULTS, LAYOUT_KEY } from './layout.js';
 
 const $ = (id) => document.getElementById(id);
 const nf = new Intl.NumberFormat('en-US');
@@ -155,6 +155,86 @@ function setLayoutColumns(name, order) {
   layoutState.columns[name].order = mergeOrder(order, COL_DEFAULTS[name]);
   persistLayout();
   renderGrid(name);   // rows repaint from the new order; the header drag gesture moves the <th> nodes itself
+}
+
+// ── column widths: a per-grid px map applied through a <colgroup> + table-layout:fixed ─────────────────
+// Widths only exist once the user drags (or hand-edits) them; until then the table stays `auto` and the
+// DOM carries no colgroup at all. applyColgroup is the only DOM writer, guarded so the offline shim
+// (auto-minted table fakes without insertBefore) is a no-op — exactly like the layout boot above.
+function setWidth(name, key, px) {
+  layoutState.columns[name].widths[key] = clampWidth(px);
+  persistLayout();
+  applyColgroup(name);
+}
+function resetColumnWidths(name) {
+  layoutState.columns[name].widths = {};
+  persistLayout();
+  applyColgroup(name);
+}
+function colgroupMarkup(name) { return applyWidthsToColgroup(layoutState.columns[name].widths, colOrder(name)); }
+function applyColgroup(name) {
+  const table = $(name);
+  if (!table || typeof table.insertBefore !== 'function') return;   // offline shim: the fakes lack insertBefore
+  const has = Object.keys(layoutState.columns[name].widths).length > 0;
+  const existing = table.querySelector('colgroup');
+  if (existing) existing.remove();
+  if (table.classList) { if (has) table.classList.add('fixed'); else table.classList.remove('fixed'); }
+  if (has) table.insertAdjacentHTML('afterbegin', colgroupMarkup(name));
+}
+
+// Column-resize grip: one 6px absolutely-positioned span on every data-key header (the sticky th is
+// already the positioning context). Drag past a 4px threshold and the table live-previews the new width;
+// pointerup commits through setWidth (clamp + persist + colgroup). A press that never exceeds the
+// threshold commits nothing and lets the native click — the sort — through; the click a browser fires
+// after a real drag is swallowed at the grip so it cannot sort as well. Double-click clears the
+// column's saved width (back to auto-fit). Pointer Events + setPointerCapture, no library, browser-only.
+function wireColumnResize(name) {
+  if (typeof document.createElement !== 'function') return;   // offline shim: nothing real to grip
+  for (const th of document.querySelectorAll(`#${name} th[data-key]`)) {
+    const key = th.dataset.key;
+    const grip = document.createElement('span');
+    grip.className = 'col-resize';
+    th.appendChild(grip);
+    let startX = 0, startW = 0, dragging = false, moved = false, swallow = false;
+    grip.addEventListener('pointerdown', (e) => {
+      dragging = true; moved = false; swallow = false; startX = e.clientX;
+      startW = th.offsetWidth || 0;
+      if (grip.setPointerCapture) grip.setPointerCapture(e.pointerId);
+      e.stopPropagation();   // the grip press must not reach the header's sort handler
+    });
+    grip.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const delta = e.clientX - startX;
+      if (!moved && Math.abs(delta) < 4) return;   // still under the threshold: a click, not a drag
+      moved = true;
+      document.body.style.userSelect = 'none';
+      // Live preview: paint the dragged width into the colgroup without persisting anything yet.
+      const table = $(name);
+      if (table && typeof table.insertAdjacentHTML === 'function') {
+        const widths = { ...layoutState.columns[name].widths, [key]: clampWidth(startW + delta) };
+        const cg = table.querySelector('colgroup');
+        const markup = applyWidthsToColgroup(widths, colOrder(name));
+        if (cg) cg.outerHTML = markup;
+        else { table.insertAdjacentHTML('afterbegin', markup); table.classList.add('fixed'); }
+      }
+    });
+    grip.addEventListener('pointerup', (e) => {
+      if (!dragging) return;
+      dragging = false;
+      document.body.style.userSelect = '';
+      if (moved) {
+        swallow = true;   // the click a browser fires after a drag must not also sort
+        setWidth(name, key, startW + (e.clientX - startX));
+      }
+    });
+    grip.addEventListener('pointercancel', () => { dragging = false; document.body.style.userSelect = ''; });
+    grip.addEventListener('click', (e) => { if (swallow) { e.stopPropagation(); swallow = false; } });
+    grip.addEventListener('dblclick', () => {
+      delete layoutState.columns[name].widths[key];   // double-click the grip: that column goes back to auto
+      persistLayout();
+      applyColgroup(name);
+    });
+  }
 }
 
 // ── state + stream ───────────────────────────────────────────────────
@@ -365,6 +445,8 @@ for (const name of Object.keys(grids)) {
     });
   }
   applyHeaderOrder(name);   // headers sit in the saved order from the first paint
+  applyColgroup(name);      // saved widths re-apply on load (no-op under the shim)
+  wireColumnResize(name);   // browser-only grip; the shim's document has no createElement
 
   $(grids[name].filter).addEventListener('input', () => {
     grids[name].text = $(grids[name].filter).value;
@@ -799,7 +881,7 @@ loadState();
 // the optimistic ban/unban row removal, and now the dedicated Blocklists tab rows (+ Add list / collect). `loadState` is exported too: a fresh page must paint from `/api/state` alone (no SSE frame,
 // no "Refresh now" click) — including fillSettingsForm painting the working rows from `/api/state` settings.
 // The page itself loads app.js as an ES module and ignores these; zero dependencies stay.
-export { renderCycle, guard, loadState, searchCandidate, searchBanned, fillSettingsForm, collectBlocklists, addBlockList, renderBlockRows, setBatch, appendBatch, dropCandidate, restoreCandidate, dropBanned, restoreBanned, setLayoutColumns };
+export { renderCycle, guard, loadState, searchCandidate, searchBanned, fillSettingsForm, collectBlocklists, addBlockList, renderBlockRows, setBatch, appendBatch, dropCandidate, restoreCandidate, dropBanned, restoreBanned, setLayoutColumns, setWidth, resetColumnWidths, colgroupMarkup, getLayoutState };
 // ── test seam (harmless in a browser) ───────────────────────────────────────────────────────────────────────────────────
 // The SSE wiring runs once at module init and `es` is a const binding, so a Node harness that imports this file twice gets
 // the cached instance — its EventSource belongs to the first DOM shim — and cannot reach the second one's handlers. This

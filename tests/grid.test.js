@@ -558,3 +558,42 @@ test('Grid_LayoutBootSurvivesMissingStorage', () => {
   assert.ok(/try \{ saveLayout\(\(k, v\) => localStorage\.setItem\(k, v\), layoutState\); \} catch \{\}/.test(appjs),
     'layout persistence is not try/catch-guarded');
 });
+
+// ── layout: column widths (Task 3) — clamping, colgroup markup, reset. The pointer gesture itself is
+// browser-only by design (Global Constraints), so only the state/logic it drives is pinned here.
+const stylecss = fs.readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
+
+test('Grid_SetWidthClampsAndPersists', () => {
+  app.setWidth('candidatesGrid', 'ip', 30);
+  assert.equal(app.getLayoutState().columns.candidatesGrid.widths.ip, 60, 'below the floor: clamps up to 60');
+  app.setWidth('candidatesGrid', 'ip', 900);
+  assert.equal(app.getLayoutState().columns.candidatesGrid.widths.ip, 600, 'above the ceiling: clamps down to 600');
+  app.setWidth('candidatesGrid', 'score', 250);
+  assert.equal(app.getLayoutState().columns.candidatesGrid.widths.score, 250, 'within bounds: stored as-is');
+  app.resetColumnWidths('candidatesGrid');   // leave no widths behind for the next reader
+});
+
+test('Grid_ColgroupMarkupFromWidths', () => {
+  assert.equal(app.colgroupMarkup('candidatesGrid'), '', 'no widths: no colgroup markup');
+  app.setWidth('candidatesGrid', 'ip', 120);
+  assert.equal(app.colgroupMarkup('candidatesGrid'), '<colgroup><col style="width:120px"/></colgroup>',
+    'one width: one col in the saved column order');
+  app.resetColumnWidths('candidatesGrid');
+});
+
+test('Grid_ResetWidthsBackToAuto', () => {
+  app.setWidth('candidatesGrid', 'ip', 120);
+  app.setWidth('candidatesGrid', 'country', 90);
+  assert.notEqual(app.colgroupMarkup('candidatesGrid'), '');
+  app.resetColumnWidths('candidatesGrid');
+  assert.deepEqual(app.getLayoutState().columns.candidatesGrid.widths, {}, 'reset empties the widths');
+  assert.equal(app.colgroupMarkup('candidatesGrid'), '', 'reset removes the colgroup markup');
+});
+
+test('Grid_FixedLayoutCssPairsWithTheFixedToggle', () => {
+  // The `.fixed` class app.js toggles must pair with the CSS that actually fixes the layout, and the
+  // grip needs its own rule — otherwise the first resize would silently do nothing.
+  assert.ok(/table\.grid\.fixed\s*\{[^}]*table-layout:\s*fixed/.test(stylecss),
+    'style.css has no table.grid.fixed { table-layout: fixed } rule');
+  assert.ok(/\.col-resize\s*\{/.test(stylecss), 'style.css has no .col-resize grip rule');
+});
