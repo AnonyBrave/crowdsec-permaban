@@ -182,23 +182,26 @@ export class GeoCountry {
     return out;
   }
 
-  /// gunzip + parse a cached file; null when it is unreadable or not valid gzip (never trusted).
+  /// gunzip + parse a cached file; null when it is unreadable, not valid gzip, or parses to zero
+  /// rows (a count-0 "dataset" is garbage — e.g. a 200 with an error-page body — never trusted).
   _tryParse(file) {
     try {
-      return parseGeoCsv(zlib.gunzipSync(fs.readFileSync(file)).toString('utf8'));
+      const index = parseGeoCsv(zlib.gunzipSync(fs.readFileSync(file)).toString('utf8'));
+      return index.count > 0 ? index : null;
     } catch {
       return null;
     }
   }
 
-  /// Fetch one month, validate it (gunzip + parseGeoCsv), then cache it via tmp-file + rename so
-  /// a half-written file can never pose as the dataset. Throws on any failure — the caller falls
-  /// back to the next month or the existing cache.
+  /// Fetch one month, validate it (gunzip + parseGeoCsv, non-empty), then cache it via tmp-file +
+  /// rename so a half-written file can never pose as the dataset. Throws on any failure — the
+  /// caller falls back to the next month or the existing cache.
   async _download(ym) {
     const resp = await this.fetcher(DBIP_URL(ym));
     if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${ym}`);
     const bytes = Buffer.from(await resp.arrayBuffer());
     const index = parseGeoCsv(zlib.gunzipSync(bytes).toString('utf8'));
+    if (index.count === 0) throw new Error(`no dataset rows in the ${ym} payload`);  // valid-gzip garbage
     const geoDir = path.join(this.dir, 'geo');
     fs.mkdirSync(geoDir, { recursive: true });
     const final = path.join(geoDir, CACHE_NAME(ym));

@@ -190,3 +190,21 @@ test('Geo_Ensure_FailedLoadIsRetriedNextCall_SuccessStaysMemoised', async () => 
   assert.equal(calls.length, 3, 'a successful load stays memoised for the process lifetime');
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('Geo_Ensure_ValidGzipOfGarbageIsNotTrustedNorCachedNorMemoised', async () => {
+  const dir = tempDir();
+  // HTTP 200 with a valid gzip body that is NOT the dataset (e.g. an error page):
+  // parseGeoCsv accepts it but yields count 0 — that must never count as a success.
+  const garbage = zlib.gzipSync(Buffer.from('<html>error page</html>'));
+  const { calls, fetcher } = recordingFetcher(() => ({
+    ok: true,
+    arrayBuffer: async () => garbage.buffer.slice(garbage.byteOffset, garbage.byteOffset + garbage.byteLength),
+  }));
+  const geo = new GeoCountry(dir, fetcher);
+  await geo.ensure();                                        // resolves — garbage never throws into the pipeline
+  assert.equal(geo.lookup('8.8.8.8'), '', 'a count-0 parse is "no dataset", not a trusted success');
+  assert.ok(!fs.existsSync(cacheFile(dir, CUR)), 'the garbage download is NOT written to the cache file');
+  await geo.ensure();                                        // a count-0 load must not be memoised
+  assert.ok(calls.length >= 3, 'the next ensure() retries the download (same semantics as a failed load)');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
