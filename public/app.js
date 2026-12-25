@@ -2,6 +2,7 @@
 // viewer, hand-drawn SVG charts (no chart library), CSV/JSON export links. Zero dependencies, loaded as an ES module.
 import { sortRows, filterRows } from './sort.js';
 import { sparkBars, barWidthPct, shortScenario } from './charts.js';
+import { loadLayout, saveLayout, defaultLayout, mergeOrder, COL_DEFAULTS, LAYOUT_KEY } from './layout.js';
 
 const $ = (id) => document.getElementById(id);
 const nf = new Intl.NumberFormat('en-US');
@@ -141,6 +142,20 @@ for (const id of ['themeLight', 'themeSystem', 'themeDark']) $(id).addEventListe
 let savedTheme = 'system';   // stored choice, applied on load: a fresh page opens exactly where the user left it.
 try { if (typeof localStorage !== 'undefined') savedTheme = localStorage.getItem(THEME_KEY) || 'system'; } catch {}
 applyTheme(savedTheme); paintThemeCtl(savedTheme);
+// ── layout: saved column order/widths + dashboard card order, persisted in localStorage like the theme ───────
+// One versioned key (public/layout.js) holds every reorderable/resizable thing on the page. The load and
+// every write are guarded exactly like the theme load above: a browser (or test shim) without localStorage
+// boots and keeps running on defaults instead of taking the page down.
+let layoutState = defaultLayout();
+try { layoutState = loadLayout(() => localStorage.getItem(LAYOUT_KEY)); } catch {}
+function persistLayout() { try { saveLayout((k, v) => localStorage.setItem(k, v), layoutState); } catch {} }
+function getLayoutState() { return layoutState; }
+function colOrder(name) { return layoutState.columns[name].order; }
+function setLayoutColumns(name, order) {
+  layoutState.columns[name].order = mergeOrder(order, COL_DEFAULTS[name]);
+  persistLayout();
+  renderGrid(name);   // rows repaint from the new order; the header drag gesture moves the <th> nodes itself
+}
 
 // ── state + stream ───────────────────────────────────────────────────
 async function loadState() {
@@ -326,6 +341,18 @@ function restoreBanned(dropped) {
   renderGrid('bannedGrid');
 }
 
+// The <thead> follows the saved order: each data-key <th> moves to its slot, the action <th> (no data-key)
+// stays last. Listeners live on the nodes themselves, so moving never re-wires or drops the sort click.
+// Under the offline shim `querySelectorAll` answers [] for this selector — a natural no-op.
+function applyHeaderOrder(name) {
+  for (const tr of document.querySelectorAll(`#${name} thead tr`)) {
+    const byKey = new Map([...tr.querySelectorAll('th[data-key]')].map((th) => [th.dataset.key, th]));
+    for (const key of colOrder(name)) { const th = byKey.get(key); if (th) tr.appendChild(th); }
+    const action = tr.querySelector('th:not([data-key])');
+    if (action) tr.appendChild(action);
+  }
+}
+
 for (const name of Object.keys(grids)) {
   for (const th of document.querySelectorAll(`#${name} th[data-key]`)) {
     const label = th.textContent;   // headers are static: wrap once, then listen
@@ -337,6 +364,7 @@ for (const name of Object.keys(grids)) {
       renderGrid(name);
     });
   }
+  applyHeaderOrder(name);   // headers sit in the saved order from the first paint
 
   $(grids[name].filter).addEventListener('input', () => {
     grids[name].text = $(grids[name].filter).value;
@@ -433,28 +461,53 @@ const ipCell = (ip) => `<span class="ip" data-profile="${esc(ip)}" title="Show t
 
 // `fade` is the batch index of an appended row (absent for the rows painted by `renderGrid`): rows arriving on a scroll
 // get the `.in` class + a staggered animation delay (the CSS keyframes in style.css do the fade), the initial window stays plain.
+// Each data-key column's <td> is one function keyed by the header's data-key: the row builders emit them in
+// the saved column order (layout.js), so dragging a header reorders cells at render time — the tbody is
+// repainted from the same order the headers sit in, never moved node by node after the fact. The action
+// <td> carries no data-key and stays hard-coded last in both builders.
+const CAND_CELLS = {
+  ip: (c) => `<td>${ipCell(c.ip)}</td>`,
+  country: (c) => `<td>${esc(c.country || '')}</td>`,
+  score: (c) => `<td class="num">${n0(c.score)}</td>`,
+  eventCount: (c) => `<td class="num">${n0(c.eventCount)}</td>`,
+  scenarioCount: (c) => `<td class="num">${c.scenarioCount}</td>`,
+  banCount: (c) => `<td class="num">${c.banCount}</td>`,
+  firstSeen: (c) => `<td>${fmtTs(c.firstSeen)}</td>`,
+  lastSeen: (c) => `<td>${fmtTs(c.lastSeen)}</td>`,
+  reason: (c) => {
+    const verdictClass = c.action === 'auto-ban' ? 'ban' : c.action === 'suggest' ? 'sug' : 'none';
+    const action = c.action === 'auto-ban'
+      ? (c.autoBannedByApp ? '<span class="tag">banned by app</span>' : '<span class="tag ban">will auto-ban</span>')
+      : c.action === 'suggest' ? '<span class="tag sug">suggested</span>' : '';
+    return `<td class="verdict ${verdictClass}" title="${esc(c.reason)}">${esc(shortReason(c.reason))} ${action}</td>`;
+  },
+};
+
 function rowCandidate(c, fade = -1) {
-  const verdictClass = c.action === 'auto-ban' ? 'ban' : c.action === 'suggest' ? 'sug' : 'none';
-  const action = c.action === 'auto-ban'
-    ? (c.autoBannedByApp ? '<span class="tag">banned by app</span>' : '<span class="tag ban">will auto-ban</span>')
-    : c.action === 'suggest' ? `<span class="tag sug">suggested</span>` : '';
   const ban = c.action !== 'none' && !c.autoBannedByApp
     ? `<button class="mini" data-ban="${esc(c.ip)}" data-score="${c.score}">Ban now</button>` : '';
-  return `<tr${fadeRowAttr(fade)}>
-    <td>${ipCell(c.ip)}</td><td>${esc(c.country || '')}</td><td class="num">${n0(c.score)}</td>
-    <td class="num">${n0(c.eventCount)}</td><td class="num">${c.scenarioCount}</td><td class="num">${c.banCount}</td>
-    <td>${fmtTs(c.firstSeen)}</td><td>${fmtTs(c.lastSeen)}</td>
-    <td class="verdict ${verdictClass}" title="${esc(c.reason)}">${esc(shortReason(c.reason))} ${action}</td>
-    <td class="actions">${ban}</td></tr>`;
+  return `<tr${fadeRowAttr(fade)}>`
+    + colOrder('candidatesGrid').map((k) => CAND_CELLS[k](c)).join('')
+    + `<td class="actions">${ban}</td></tr>`;
 }
 
+const BAN_CELLS = {
+  ip: (b) => `<td>${ipCell(b.ip)}</td>`,
+  country: (b) => `<td>${esc(b.country || '')}</td>`,
+  scenario: (b) => `<td>${esc(b.scenario)}</td>`,
+  origin: (b) => `<td>${esc(b.origin)}</td>`,
+  events: (b) => `<td class="num">${n0(b.events)}</td>`,
+  bans: (b) => `<td class="num">${b.bans}</td>`,
+  score: (b) => `<td class="num">${n0(b.score)}</td>`,
+  createdAt: (b) => `<td>${fmtTs(b.createdAt)}</td>`,
+  expiresAt: (b) => `<td>${fmtTs(b.expiresAt)}</td>`,
+  autoBannedByApp: (b) => `<td>${b.autoBannedByApp ? '<span class="tag">by app</span>' : ''}</td>`,
+};
+
 function rowBanned(b, fade = -1) {
-  return `<tr${fadeRowAttr(fade)}>
-    <td>${ipCell(b.ip)}</td><td>${esc(b.country || '')}</td><td>${esc(b.scenario)}</td><td>${esc(b.origin)}</td>
-    <td class="num">${n0(b.events)}</td><td class="num">${b.bans}</td><td class="num">${n0(b.score)}</td>
-    <td>${fmtTs(b.createdAt)}</td><td>${fmtTs(b.expiresAt)}</td>
-    <td>${b.autoBannedByApp ? '<span class="tag">by app</span>' : ''}</td>
-    <td class="actions"><button class="mini" data-unban="${b.id}">Unban</button></td></tr>`;
+  return `<tr${fadeRowAttr(fade)}>`
+    + colOrder('bannedGrid').map((k) => BAN_CELLS[k](b)).join('')
+    + `<td class="actions"><button class="mini" data-unban="${b.id}">Unban</button></td></tr>`;
 }
 
 // The fade-in attribute for a batch row: `.in` drives the keyframe animation, the delay staggers the batch so 25 rows
@@ -746,7 +799,7 @@ loadState();
 // the optimistic ban/unban row removal, and now the dedicated Blocklists tab rows (+ Add list / collect). `loadState` is exported too: a fresh page must paint from `/api/state` alone (no SSE frame,
 // no "Refresh now" click) — including fillSettingsForm painting the working rows from `/api/state` settings.
 // The page itself loads app.js as an ES module and ignores these; zero dependencies stay.
-export { renderCycle, guard, loadState, searchCandidate, searchBanned, fillSettingsForm, collectBlocklists, addBlockList, renderBlockRows, setBatch, appendBatch, dropCandidate, restoreCandidate, dropBanned, restoreBanned };
+export { renderCycle, guard, loadState, searchCandidate, searchBanned, fillSettingsForm, collectBlocklists, addBlockList, renderBlockRows, setBatch, appendBatch, dropCandidate, restoreCandidate, dropBanned, restoreBanned, setLayoutColumns };
 // ── test seam (harmless in a browser) ───────────────────────────────────────────────────────────────────────────────────
 // The SSE wiring runs once at module init and `es` is a const binding, so a Node harness that imports this file twice gets
 // the cached instance — its EventSource belongs to the first DOM shim — and cannot reach the second one's handlers. This

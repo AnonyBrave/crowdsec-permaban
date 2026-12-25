@@ -144,7 +144,7 @@ test('Ui_GridPaginationWired', () => {
 // app.js loads as an ES module, so every relative import must be a real file the static UI serves.
 test('Ui_AppImportsResolveToRealServedFiles', async () => {   // async: it executes the chart module to prove the strip
   const specifiers = [...appjs.matchAll(/from\s*'(\.[^']+)'/g)].map((m) => m[1]);
-  assert.deepEqual(specifiers, ['./sort.js', './charts.js']);   // the page keeps to its two helper modules
+  assert.deepEqual(specifiers, ['./sort.js', './charts.js', './layout.js']);   // the page keeps to its three helper modules — layout.js joined with the layout reorganization
   for (const s of specifiers) assert.ok(fs.existsSync(path.join(PUBLIC, s.slice(2))), `import ${s} is not a file`);
 
   // The functions app.js calls from charts.js are the ones it exports.

@@ -479,3 +479,82 @@ test('Grid_OptimisticRowRemovalAndRestore', () => {
   // Leave the shared grid state where the next reader expects it.
   app.renderCycle(snapshot());
 });
+
+// ── layout: the saved column order reaches the rendered rows ─────────────────────────────────────────────
+// The drag gestures live in the browser (Pointer Events, untested here by design); what they drive is
+// tested: rows repaint from the saved order, sorting still works on a moved column, and a page with no
+// localStorage boots on defaults. The layout module itself is pinned by tests/layout.test.js.
+const LAYOUT = await import('../public/layout.js');
+const appjs = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+// data-profile only ever sits in the ip cell — search the whole row so the ip order can be read back at
+// any column order (the first cell is no longer necessarily the ip after a reorder).
+const ipsOf = (html) => rowCells(html).map((tds) => /data-profile="([^"]+)"/.exec(tds.join(''))?.[1] ?? null);
+
+test('Grid_ColumnsRenderInDefaultOrderWithReorder', () => {
+  app.renderCycle(snapshot());
+  type('candidatesGrid', '');
+  type('bannedGrid', '');
+
+  // Default order = index.html order: every painted row emits its <td>s in exactly that sequence.
+  const candOrder = shown('candidatesGrid');
+  const candRows = rowCells(els.candidateRows.innerHTML);
+  assert.ok(candRows.length > 0, 'the fixture paints rows');
+  candRows.forEach((tds, i) => {
+    const r = CAND.find((x) => x.ip === candOrder[i]);
+    assert.deepEqual(tds.slice(0, 9), LAYOUT.COL_DEFAULTS.candidatesGrid.map((k) => candCell(r, k)),
+      `candidates row ${candOrder[i]}: cells follow the default column order`);
+  });
+
+  // A saved reorder re-renders rows in the new order — the action cell (no data-key) stays last.
+  // The sort state does not change with a column reorder, so the row order captured above still holds.
+  const rotatedC = ['score', 'ip', 'country', 'eventCount', 'scenarioCount', 'banCount', 'firstSeen', 'lastSeen', 'reason'];
+  app.setLayoutColumns('candidatesGrid', rotatedC);
+  rowCells(els.candidateRows.innerHTML).forEach((tds, i) => {
+    const r = CAND.find((x) => x.ip === candOrder[i]);
+    assert.deepEqual(tds.slice(0, 9), rotatedC.map((k) => candCell(r, k)), 'candidates row: cells follow the saved order');
+    const wantBan = r.action !== 'none' && !r.autoBannedByApp
+      ? `<button class="mini" data-ban="${r.ip}" data-score="${r.score}">Ban now</button>` : '';
+    assert.equal(tds[9], wantBan, 'the action cell stays last, untouched by the reorder');
+  });
+
+  // Same contract on the Banned grid, whose columns are a different set.
+  const bannedOrder = ipsOf(els.bannedRows.innerHTML);
+  const rotatedB = ['scenario', 'ip', 'country', 'origin', 'events', 'bans', 'score', 'createdAt', 'expiresAt', 'autoBannedByApp'];
+  app.setLayoutColumns('bannedGrid', rotatedB);
+  rowCells(els.bannedRows.innerHTML).forEach((tds, i) => {
+    const r = BANNED.find((x) => x.ip === bannedOrder[i]);
+    assert.deepEqual(tds.slice(0, 10), rotatedB.map((k) => bannedCell(r, k)), 'banned row: cells follow the saved order');
+    assert.equal(tds[10], `<button class="mini" data-unban="${r.id}">Unban</button>`, 'the unban cell stays last');
+  });
+
+  // Leave the grids on the shipped defaults for the next reader.
+  app.setLayoutColumns('candidatesGrid', LAYOUT.COL_DEFAULTS.candidatesGrid);
+  app.setLayoutColumns('bannedGrid', LAYOUT.COL_DEFAULTS.bannedGrid);
+  app.renderCycle(snapshot());
+});
+
+test('Grid_HeaderReorderKeepsSortWorking', () => {
+  // A column moved to a new position still sorts by its key: the click listener lives on the <th>
+  // itself, and rows repaint from the sort state — never from cell positions.
+  const rotated = ['reason', 'lastSeen', 'firstSeen', 'banCount', 'scenarioCount', 'eventCount', 'score', 'country', 'ip'];
+  app.setLayoutColumns('candidatesGrid', rotated);
+  click('candidatesGrid', 'score');   // numeric → high-first; the mirror tracks the transition
+  assert.equal(JSON.stringify(ipsOf(els.candidateRows.innerHTML)), JSON.stringify(expectOrder(CAND, 'score', -1)),
+    'sorting by a moved column still orders the rows by that column');
+  const th = headersById.candidatesGrid.find((t) => t.dataset.key === 'score');
+  assert.equal(th.ind.textContent.trim(), '▼', 'the arrow still tracks the active sort on the moved header');
+
+  // Restore the shipped order + a clean slate for the next reader.
+  app.setLayoutColumns('candidatesGrid', LAYOUT.COL_DEFAULTS.candidatesGrid);
+  app.renderCycle(snapshot());
+});
+
+test('Grid_LayoutBootSurvivesMissingStorage', () => {
+  // The layout load is guarded exactly like the theme load: a browser (or shim) without localStorage
+  // boots on defaults instead of taking the page down. Pinned statically, the way the theme wiring is.
+  assert.ok(appjs.includes("from './layout.js'"), 'app.js does not import the layout module');
+  assert.ok(/try \{ layoutState = loadLayout\(\(\) => localStorage\.getItem\(LAYOUT_KEY\)\); \} catch \{\}/.test(appjs),
+    'the layout boot is not try/catch-guarded');
+  assert.ok(/try \{ saveLayout\(\(k, v\) => localStorage\.setItem\(k, v\), layoutState\); \} catch \{\}/.test(appjs),
+    'layout persistence is not try/catch-guarded');
+});
