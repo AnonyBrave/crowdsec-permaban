@@ -1,5 +1,5 @@
 // The policy rule, mirroring src/PermaBan.Core/Rules/AutoBanRule.cs. Check order matters:
-//   - candidate + country unknown / empty            -> suggest ("… — unknown country")
+//   - candidate + country unknown / empty            -> treated as foreign (not safe-listed)
 //   - master auto-ban switch off                     -> suggest (wins over a safe-country score above the gate)
 //   - candidate in safe list, gate off               -> suggest ("score gate off")
 //   - candidate in safe list, score < threshold      -> suggest ("safe country (FR), score 2 300 < 2 500")
@@ -46,9 +46,6 @@ export function evaluate(profile, settings) {
   if (!profile.isCandidate) return { action: Action.None, reason: '' };
 
   const reason = describeCandidate(profile);
-
-  if (isUnknownCountry(profile.country))
-    return { action: Action.Suggest, reason: `${reason} — unknown country` };
 
   // The master switch wins first: when auto-ban is off nothing is ever banned.
   if (!settings.autoBanEnabled)

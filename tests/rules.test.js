@@ -75,14 +75,25 @@ test('MasterSwitchOff_WinsOverSafeCountryScore', () => {
   assert.match(d.reason, /auto-ban disabled/);
 });
 
-test('UnknownCountry_IsSuggestOnly', () => {
+test('UnknownCountry_TreatedAsForeign_IsAutoBanned', () => {
   for (const country of ['', '   ', 'Unknown', 'unknown']) {
     const p = profile('1.2.3.4', { bans: 5, country });       // score clears every threshold
     p.score = 9000;
     const d = evaluate(p, settings());
-    assert.equal(d.action, Action.Suggest);
-    assert.match(d.reason, /unknown country/);
+    assert.equal(d.action, Action.AutoBan);
+    assert.match(d.reason, /recidivist \(5 bans\)/);
+    assert.ok(!/unknown country/.test(d.reason));             // treated like the rest — no special suffix
   }
+});
+
+test('UnknownCountry_MasterSwitchOff_StillSuggests', () => {
+  const p = profile('1.2.3.4', { bans: 5, country: '' });
+  p.score = 9000;
+  const s = settings();
+  s.autoBanEnabled = false;
+  const d = evaluate(p, s);
+  assert.equal(d.action, Action.Suggest);
+  assert.match(d.reason, /auto-ban disabled/);
 });
 
 test('NotCandidate_IsNone', () => {
