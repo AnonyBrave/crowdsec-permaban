@@ -170,3 +170,23 @@ test('Geo_Ensure_MemoisesConcurrentCalls', async () => {
   assert.equal(geo.lookup('8.8.8.8'), 'US');
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('Geo_Ensure_FailedLoadIsRetriedNextCall_SuccessStaysMemoised', async () => {
+  const dir = tempDir();
+  let online = false;
+  const calls = [];
+  const geo = new GeoCountry(dir, async (url) => {
+    calls.push(url);
+    return online ? gzipResponse() : noNetwork();
+  });
+  await geo.ensure();                                        // offline: both months fail
+  assert.equal(calls.length, 2, 'current + previous month were tried');
+  assert.equal(geo.lookup('8.8.8.8'), '');
+  online = true;
+  await geo.ensure();                                        // a failed load must not be memoised
+  assert.equal(calls.length, 3, 'the next ensure() retries the download');
+  assert.equal(geo.lookup('8.8.8.8'), 'US');
+  await geo.ensure();
+  assert.equal(calls.length, 3, 'a successful load stays memoised for the process lifetime');
+  fs.rmSync(dir, { recursive: true, force: true });
+});

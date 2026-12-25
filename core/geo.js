@@ -119,13 +119,19 @@ export class GeoCountry {
     this.dir = dir;
     this.fetcher = fetcher;
     this.index = null;          // parseGeoCsv result of the chosen file, set by ensure()
-    this._ensuring = null;      // memoised promise: concurrent/repeat ensure() calls share one run
+    this._ensuring = null;      // in-flight promise: concurrent ensure() calls share one run; cleared after a failed load
   }
 
-  /// Resolve the dataset. Memoised — the download/parse runs at most once per instance, and
-  /// concurrent callers share the single promise. Never rejects: any failure leaves `index` null.
+  /// Resolve the dataset. Concurrent callers share the single in-flight promise; a SUCCESSFUL load
+  /// stays memoised for the process lifetime, but a failed one (no dataset produced) clears the
+  /// memo so the next cycle's ensure() retries the download. Never rejects: any failure leaves
+  /// `index` null.
   async ensure() {
-    if (!this._ensuring) this._ensuring = this._resolve().catch(() => {});
+    if (!this._ensuring) {
+      this._ensuring = this._resolve()
+        .catch(() => {})
+        .then(() => { if (!this.index) this._ensuring = null; });   // failure → retry next time
+    }
     return this._ensuring;
   }
 
