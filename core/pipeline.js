@@ -34,13 +34,16 @@ export function resyncDue(lastFullIso, now, intervalMs = FULL_SYNC_HOURS * 36000
 
 export class Pipeline {
   /// getSettings: () => settings (live), store, source (ISource+IBanExecutor), log; `blockFetcher(url)` is the list-download seam
-  /// (`fetchBlocklist` in production, a fixture in tests) so every blocklist flow stays offline.
-  constructor({ getSettings, store, source, log, blockFetcher = fetchBlocklist }) {
+  /// (`fetchBlocklist` in production, a fixture in tests) so every blocklist flow stays offline. `geo` is the optional
+  /// country-enrichment seam (GeoCountry from core/geo.js): when present, empty-country candidates are resolved from
+  /// the local dataset before the rules run.
+  constructor({ getSettings, store, source, log, blockFetcher = fetchBlocklist, geo = null }) {
     this.getSettings = getSettings;
     this.store = store;
     this.source = source;
     this.log = log ?? (() => {});
     this.blockFetcher = blockFetcher;
+    this.geo = geo;
     this.notifier = () => {};
     this.running = false;
     this.timer = null;
@@ -410,6 +413,24 @@ export class Pipeline {
       .filter((p) => p.isCandidate && !(permaBanOwns.has(p.ip) && p.currentlyBanned))
       .sort((a, b) => b.score - a.score
         || (String(b.lastSeen ?? b.firstSeen ?? '')).localeCompare(String(a.lastSeen ?? a.firstSeen ?? '')));
+
+    // 2.5) Geo enrichment: fill the empty country of every candidate from the local DB-IP dataset before the rules
+    // run, so the rules see a resolved country instead of "unknown". Only gaps are filled — a country already known
+    // from an alert is never overwritten. A dataset that cannot be loaded only logs one line: the candidates keep
+    // their country and the unknown-country policy still applies.
+    if (this.geo && candidates.some((c) => !c.country)) {
+      try {
+        await this.geo.ensure();
+        for (const c of candidates) {
+          if (!c.country) {
+            const cc = this.geo.lookup(c.ip);
+            if (cc) c.country = cc;
+          }
+        }
+      } catch (e) {
+        this.log(`Geo dataset unavailable: ${e.message} — candidates keep their country.`);
+      }
+    }
 
     const firstRun = !s.initialized;
     const notified = new Set(this.store.notifiedIps());

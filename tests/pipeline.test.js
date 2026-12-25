@@ -1011,3 +1011,89 @@ test('WebhookDedup_FailedBans_AreDedupedPerIpToo', async () => {
   assert.equal(h.store.notifyMemoGet('failed', '1.2.3.4').suppressed, 1);
   fs.rmSync(h.dir, { recursive: true, force: true });
 });
+
+// ── geo enrichment: candidates with an empty country are resolved from the local DB-IP dataset (core/geo.js)
+// before the rules run. The dataset only fills gaps — a country known from an alert is never overwritten — and a
+// dataset that cannot be loaded degrades to "no country", where the unknown-country policy (Task 1) still applies.
+
+// Mirrors `harness` but passes the geo seam through (the shared harness stays untouched; this follows the
+// direct-construction pattern the watermark tests use). `initialized: true` skips the baseline so verdicts are
+// observable in a single cycle.
+function geoHarness(initialEvents, geo) {
+  const dir = tempDir();
+  const store = EventStore.open(dir);
+  const s = settings({ initialized: true });
+  const logs = [], notices = [];
+  const source = mockSource(initialEvents);
+  const p = new Pipeline({ getSettings: () => s, store, source, log: (l) => logs.push(l), geo });
+  p.notifier = (title, body) => notices.push(`${title}: ${body}`);
+  return { dir, store, settings: s, pipeline: p, source, logs, notices };
+}
+
+test('GeoEnrichment_ForeignDatasetHit_AutoBansTheCandidate_AndEnsuresOnce', async () => {
+  let ensureCalls = 0;
+  const geo = { lookup: (ip) => (ip === '1.2.3.4' ? 'US' : ''), ensure: async () => { ensureCalls++; } };
+  const h = geoHarness(seeds('1.2.3.4', ''), geo);   // recidivist, no country anywhere
+
+  const r = await h.pipeline.runCycle();
+
+  assert.equal(ensureCalls, 1, 'the dataset is ensured once per cycle');
+  assert.equal(r.candidates[0].country, 'US', 'the enriched country flows into the candidate list');
+  assert.equal(r.candidates[0].action, 'auto-ban');   // US is not safe-listed → foreign
+  assert.equal(h.source.calls.length, 1);
+  assert.equal(r.autoBansIssued, 1);
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('GeoEnrichment_SafeDatasetHit_SuggestsBelowTheGate', async () => {
+  const geo = { lookup: () => 'FR', ensure: async () => {} };   // FR is on the safe list
+  const h = geoHarness(seeds('1.2.3.4', ''), geo);
+
+  const r = await h.pipeline.runCycle();
+  const c = r.candidates.find((x) => x.ip === '1.2.3.4');
+  assert.ok(c);
+  assert.equal(c.country, 'FR');
+  assert.equal(c.action, 'suggest');                       // score 1,650 < the 2,500 gate
+  assert.match(c.reason, /safe country \(FR\), score 1,650 < 2,500/);
+  assert.equal(h.source.calls.length, 0, 'nothing banned on the server');
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('GeoEnrichment_NoGeoOption_UnknownCountryFallsThroughToTheRules', async () => {
+  const h = geoHarness(seeds('1.2.3.4', ''));              // no geo seam at all
+
+  const r = await h.pipeline.runCycle();
+  const c = r.candidates.find((x) => x.ip === '1.2.3.4');
+  assert.equal(c.country, '');
+  assert.equal(c.action, 'auto-ban', 'unknown country is foreign — the Task 1 default, no geo needed');
+  assert.equal(h.source.calls.length, 1);
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('GeoEnrichment_KnownCountryIsNeverOverwritten', async () => {
+  // The alert carries FR (safe list); the dataset would answer 'US' for the same IP.
+  const geo = { lookup: () => 'US', ensure: async () => {} };
+  const h = geoHarness(seeds('1.2.3.4', 'FR'), geo);
+
+  const r = await h.pipeline.runCycle();
+  const c = r.candidates.find((x) => x.ip === '1.2.3.4');
+  assert.equal(c.country, 'FR', 'the dataset only fills gaps — a known country stays');
+  assert.equal(c.action, 'suggest');
+  assert.match(c.reason, /safe country \(FR\)/);
+  assert.equal(h.source.calls.length, 0);
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('GeoEnrichment_EnsureRejection_KeepsTheCycleAlive_AndTheUnknownPolicy', async () => {
+  const geo = { lookup: () => 'US', ensure: async () => { throw new Error('download failed'); } };
+  const h = geoHarness(seeds('1.2.3.4', ''), geo);
+
+  const r = await h.pipeline.runCycle();   // a rejecting ensure must never crash the cycle
+
+  assert.ok(r.connected);
+  assert.equal(r.candidates[0].country, '', 'a dataset that could not load is never consulted');
+  assert.equal(r.autoBansIssued, 1, 'unknown country → foreign → auto-banned per Task 1');
+  assert.equal(h.source.calls.length, 1);
+  assert.ok(h.logs.some((l) => l.includes('download failed')), `the rejection is one activity line: ${JSON.stringify(h.logs)}`);
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});

@@ -9,6 +9,7 @@ import { SettingsStore, resolveDataDirectory, scratchDataDirectory, seedFromEnv,
 import { EventStore } from './core/store.js';
 import { CrowdSecSource, SourceAuthException, SourceException } from './core/source.js';
 import { Pipeline } from './core/pipeline.js';
+import { GeoCountry } from './core/geo.js';
 import { postNotification, PROVIDER_IDS } from './core/notify.js';
 import { candidatesCsv, bannedCsv, eventsNdjson } from './core/export.js';
 // The dashboard geometry lives in public/charts.js (the UI's own module) — /api/inspect answers from it, so the
@@ -61,6 +62,7 @@ const pipeline = new Pipeline({
   store,
   source,
   log: (line) => addActivity(line, classify(line)),
+  geo: new GeoCountry(dir),   // dataset cache: <dataDir>/geo/ (GeoCountry appends the folder)
 });
 // The web edition has no tray balloons: notifications are activity-log lines plus a webhook POST
 // (`notifyWebhookUrl`). `notifyFormat` picks the payload shape — ntfy text/json, or `discord`, which sends
