@@ -362,10 +362,12 @@ test('Ui_DashboardCardsCarryDataCardKeys', () => {
   const charts = [...html.matchAll(/<div class="chart card" data-card="(\w+)">/g)].map((m) => m[1]);
   assert.deepEqual(charts, ['recidivism', 'scenarios', 'countries'],
     'the 3 chart cards carry their data-card keys in document order');
-  // The full-width sparkline card stays anchored: it is dragged by nothing and moves by nothing.
-  const fullTag = /<div class="chart card chart-full"[^>]*>/.exec(html);
-  assert.ok(fullTag, 'the sparkline card opening div is gone from the page');
-  assert.ok(!fullTag[0].includes('data-card'), 'the sparkline card must carry no data-card — it never moves');
+  // The full-width sparkline card is a member of the charts group: it lives inside .charts, carries
+  // data-card="sparkline", and spans the grid — so it drags among the other chart cards like them.
+  const fullTag = /<div class="chart card chart-full" data-card="sparkline"[^>]*>/.exec(html);
+  assert.ok(fullTag, 'the sparkline card must carry data-card="sparkline" — it is draggable now');
+  const chartsOpen = html.indexOf('<div class="charts">');
+  assert.ok(html.indexOf(fullTag[0]) > chartsOpen, 'the sparkline card must live inside the .charts container');
 });
 
 test('Ui_LayoutResetButtonWired', () => {
@@ -428,4 +430,6 @@ test('Ui_CardDragReordersLiveWithFlip', () => {
   assert.ok(wire.includes('flipReorder('), 'the drag must reorder siblings live through flipReorder');
   assert.ok(wire.includes("classList.add('snap')"), 'the drop must settle with the snap transition');
   assert.ok(/dataset\.card/.test(wire) && !/before\.dataset\.card/.test(wire), 'drop commits the DOM order, not the old midpoint splice');
+  const flip = /function flipReorder\([\s\S]*?\n\}/.exec(appjs)[0];
+  assert.ok(flip.includes('setTimeout(done, 250)'), 'flipReorder needs a timer fallback — transitionend can be swallowed by DOM moves');
 });

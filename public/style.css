@@ -175,7 +175,7 @@ html[data-theme="light"] .chip.sky{background:#e0f2fe;color:#0369a1} html[data-t
 
 .charts { display:grid; gap:16px; grid-template-columns: repeat(auto-fit,minmax(300px,1fr)); align-items:start; }
 .chart.card { cursor:grab; }
-.chart-full { margin-bottom:0; } .chart-body{ margin-top:8px; background:rgba(2,6,23,.18); border-radius:.5rem; padding:8px;} html[data-theme=light] .chart-body{background:#f8fafc}
+.chart-full { grid-column: 1 / -1; margin-bottom:0; } .chart-body{ margin-top:8px; background:rgba(2,6,23,.18); border-radius:.5rem; padding:8px;} html[data-theme=light] .chart-body{background:#f8fafc}
 .chart h3 { margin:0 0 4px; font-size:15.5px; font-weight:700; color:var(--text); display:flex; align-items:center; gap:8px;}
 .chart h3 svg{width:20px;height:20px;color:var(--muted)} .chart svg{max-width:100%;height:auto}
 #sparkline { overflow:visible; }   /* first/last value labels sit centred on their bar, not clipped by the box */

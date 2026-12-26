@@ -290,7 +290,7 @@ function wireColumnDrag(name) {
 }
 
 // ── dashboard cards: the KPI strip and the chart row reorder by data-card key, same persisted layout ────
-// The full-width sparkline card sits outside both containers and carries no data-card, so it never moves.
+// The full-width sparkline card is a member of the charts container (it spans the grid via CSS), so it moves with them.
 function applyDashboardOrder() {
   if (typeof document.querySelector !== 'function') return;   // the offline shim's document has no querySelector at all
   for (const [sel, order] of [['.kpis.wide', layoutState.dashboard.kpis], ['.charts', layoutState.dashboard.charts]]) {
@@ -349,7 +349,9 @@ function flipReorder(host, dragged, mutate) {
     for (const el of movedEls) {
       el.style.transition = 'transform 160ms ease';
       el.style.transform = '';
-      el.addEventListener('transitionend', () => { el.style.transition = ''; el.style.transform = ''; }, { once: true });
+      const done = () => { el.style.transition = ''; el.style.transform = ''; };
+      el.addEventListener('transitionend', done, { once: true });
+      setTimeout(done, 250);   // fallback: a DOM move or a non-interpolable value can swallow transitionend
     }
   });
 }
@@ -357,8 +359,8 @@ function flipReorder(host, dragged, mutate) {
 // Card drag-reorder: press a card, move past 4px, and the card follows the cursor while the siblings
 // make room live (FLIP) as the pointer crosses their midpoints. On release the card settles into its
 // slot (snap) and the live DOM order is committed. A press that lands on a link or button inside a
-// card never starts a drag (the raw-history download stays clickable), and the sparkline card carries
-// no data-card, so it is neither dragged nor dropped.
+// card never starts a drag (the raw-history download stays clickable). The full-width sparkline card
+// is a member of the charts group too — it drags and drops like the rest.
 function wireCardDrag(sel) {
   if (typeof document.querySelector !== 'function') return;   // offline shim: no real nodes to drag
   const host = document.querySelector(sel);

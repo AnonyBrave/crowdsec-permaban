@@ -32,7 +32,7 @@ test('Layout_DefaultsMatchIndexHtmlColumns', () => {
 
 test('Layout_CardDefaults', () => {
   assert.deepEqual(L.CARD_DEFAULTS.kpis, ['events', 'candidates', 'banned', 'issued', 'blocklist']);
-  assert.deepEqual(L.CARD_DEFAULTS.charts, ['recidivism', 'scenarios', 'countries']);
+  assert.deepEqual(L.CARD_DEFAULTS.charts, ['sparkline', 'recidivism', 'scenarios', 'countries']);
 });
 
 test('Layout_ClampWidthBounds', () => {

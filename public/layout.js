@@ -19,11 +19,12 @@ export const COL_DEFAULTS = {
   bannedGrid: ['ip', 'country', 'scenario', 'origin', 'events', 'bans', 'score', 'createdAt', 'expiresAt', 'autoBannedByApp'],
 };
 
-// The five KPI cards and the three chart cards, in document order. The full-width sparkline card and
-// the blocklist banner are anchored: they carry no data-card key and never move.
+// The five KPI cards and the four chart cards (the full-width sparkline first, matching its default
+// position at the top of the charts grid), in document order. The blocklist banner is anchored: it
+// carries no data-card key and never moves.
 export const CARD_DEFAULTS = {
   kpis: ['events', 'candidates', 'banned', 'issued', 'blocklist'],
-  charts: ['recidivism', 'scenarios', 'countries'],
+  charts: ['sparkline', 'recidivism', 'scenarios', 'countries'],
 };
 
 const MIN_W = 60;
