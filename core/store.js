@@ -81,6 +81,7 @@ export class EventStore {
     this.bansIssuedTotal = 0;           // lifetime count of permanent bans issued by this app, persisted as `autoBansTotal`
     this.blockBans = new Map();         // imported-list IPs the app manages: ip -> {ip, addedAt, removedAt, sources:[urls]}
     this.listSyncs = new Map();          // url -> ISO stamp of that URL's last successful fetch; persisted so restarts keep every schedule
+    this.listSizes = new Map();          // url -> last parsed count of that list; persisted as `size` on the blockLists entries
     this.appendedSinceCompact = 0;
     // Day buckets, maintained incrementally (see addDayRows / rebuildDayIndex). The dashboard series used to scan the
     // whole store: with ~260k stored events that is extra full passes per cycle for a window of 30 days. So each day keeps
@@ -156,6 +157,10 @@ export class EventStore {
         if (!e || typeof e.url !== 'string' || !e.url) continue;
         const at = typeof e.at === 'string' && e.at ? e.at : null;
         if (at) this.listSyncs.set(e.url, at);
+        // The size loads independently of `at`: a garbage stamp drops but a real size still stands. Garbage or legacy
+        // (missing) size → null, never a throw — same rule as every other state field.
+        const size = Number.isFinite(e.size) && e.size >= 0 ? Math.floor(e.size) : null;
+        if (size !== null) this.listSizes.set(e.url, size);
       }
       if (legacyUrl && legacyAt && !this.listSyncs.has(legacyUrl)) this.listSyncs.set(legacyUrl, legacyAt);
       // Fetch watermarks from an earlier launch: a restart resumes the incremental pull instead of re-downloading the
@@ -314,6 +319,11 @@ export class EventStore {
   setListSync(url, iso) { if (!this.readOnly && url) this.listSyncs.set(url, iso); }
   listSyncAt(url) { return this.listSyncs.get(url) ?? null; }
 
+  /// Last parsed size of one blocklist URL: stamped on every successful fetch (which also stamps the schedule). null
+  /// until known; a read-only launch keeps reading the loaded sizes but records nothing, like every write here.
+  setListSize(url, n) { if (!this.readOnly && url) this.listSizes.set(url, n); }
+  listSizeAt(url) { return this.listSizes.get(url) ?? null; }
+
   /// The full decision-listing re-sync schedule: when the whole listing was last paged (ISO|null). The incremental pull
   /// rides the decision-ID watermark between full syncs; a restart resumes the cadence from this stamp.
   setDecisionSync(ts) { if (!this.readOnly) this.lastFullDecisionSync = ts ?? null; }
@@ -342,7 +352,7 @@ export class EventStore {
         expiredOverrides: [...this.expiredOverrides],
         deletedKeys: [...this.deletedKeys],
         autoBansTotal: this.bansIssuedTotal,
-        blockLists: [...this.listSyncs.entries()].map(([url, at]) => ({ url, at })).sort((a, b) => a.url.localeCompare(b.url)),
+        blockLists: [...this.listSyncs.entries()].map(([url, at]) => ({ url, at, size: this.listSizes.get(url) ?? null })).sort((a, b) => a.url.localeCompare(b.url)),
         blockBans: [...this.blockBans.values()],
         since: this.since,   // resume the incremental pull after a restart
         decisionSync: this.lastFullDecisionSync,   // the 24 h full re-sync schedule survives a restart

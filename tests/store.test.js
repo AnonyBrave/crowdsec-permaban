@@ -530,6 +530,44 @@ test('BlockBans_ScheduleAndOwnershipRoundTripThroughState', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('BlockListSizes_PersistPerUrl_AndLegacyOrGarbageLoadsAsNull', () => {
+  const dir = tempDir();
+  const s = EventStore.open(dir);
+  assert.equal(s.listSizeAt('https://example.test/listA'), null);
+
+  s.setListSize('https://example.test/listA', 140000);
+  s.setListSync('https://example.test/listA', '2026-12-26T00:00:00.000Z');
+  s.setListSize('https://example.test/listB', 0);            // a fetched-but-empty list is a real size
+  s.setListSync('https://example.test/listB', '2026-12-26T00:00:00.000Z');
+  assert.ok(s.persist());
+
+  const again = EventStore.open(dir);
+  assert.equal(again.listSizeAt('https://example.test/listA'), 140000);
+  assert.equal(again.listSizeAt('https://example.test/listB'), 0);
+  assert.equal(again.listSizeAt('https://example.test/listC'), null);
+
+  // Legacy entry without `size`, and garbage sizes: null, never a throw (same rule as every other state field).
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({
+    blockLists: [
+      { url: 'https://example.test/legacy', at: '2026-12-25T00:00:00.000Z' },
+      { url: 'https://example.test/garbage', at: '2026-12-25T00:00:00.000Z', size: 'huge' },
+      { url: 'https://example.test/negative', at: '2026-12-25T00:00:00.000Z', size: -5 },
+    ],
+  }));
+  const legacy = EventStore.open(dir);
+  assert.equal(legacy.listSizeAt('https://example.test/legacy'), null);
+  assert.equal(legacy.listSizeAt('https://example.test/garbage'), null);
+  assert.equal(legacy.listSizeAt('https://example.test/negative'), null);
+
+  // Read-only launch: loaded sizes stay readable, setListSize records nothing (same freeze as setListSync).
+  const ro = EventStore.open(dir, { simulateBlockedWrites: true });
+  assert.equal(ro.listSizeAt('https://example.test/legacy'), null);
+  ro.setListSize('https://example.test/new', 7);
+  assert.equal(ro.listSizeAt('https://example.test/new'), null);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('BlockState_ReadOnlyLaunchFreezesRecordsAndSchedule', () => {
   const dir = tempDir();
   const first = EventStore.open(dir);
