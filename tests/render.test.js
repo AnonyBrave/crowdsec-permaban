@@ -259,3 +259,78 @@ test('Ui_ProgressFramePaintsTheActivityLogLive', async () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ── blocklist progress, task 4: the banner card paint + the pure markup seam ───────────────────────────
+// One row per configured list (pill, bar, percent, counter), the footer summing the known sizes, and the
+// empty state when no list is configured. Rows are replaced on every render — repeated renderCycle calls
+// must never duplicate them. `progressMarkup` is the shared pure renderer the table cells use too.
+const blDetail = (over = {}) => ({ url: 'https://example.test/list', enabled: true, syncAt: null, added: 0, unbanned: 0, skip: null, snapshotSize: null, owned: 0, ...over });
+const BL_ROWS = [
+  blDetail({ url: 'https://a.test/l', snapshotSize: 140000, owned: 114800 }),            // synced, 82 %
+  blDetail({ url: 'https://b.test/l', skip: 'not due', snapshotSize: 100, owned: 50 }),  // up to date, 50 %
+  blDetail({ url: 'https://c.test/l', skip: 'fetch failed', snapshotSize: null, owned: 3 }), // failed, size unknown
+  blDetail({ url: 'https://d.test/l', snapshotSize: 0, owned: 0 }),                      // fetched but empty
+];
+
+test('Render_BlocklistBannerDrawsRowsFooterAndEveryState', async () => {
+  const { els, dir, child, mock, refresh, render, cleanup } = await runUi();
+  try {
+    const snap = await refresh();
+    snap.blocklists = BL_ROWS.map((d) => ({ ...d }));
+    render(snap);
+    const rowsHtml = els.blProgressRows.innerHTML;
+    assert.equal([...rowsHtml.matchAll(/class="bl-row"/g)].length, 4, 'one row per list');
+    for (const d of BL_ROWS) assert.ok(rowsHtml.includes(d.url), `the row for ${d.url} is missing`);
+    assert.ok(rowsHtml.includes('Synced') && rowsHtml.includes('Up to date') && rowsHtml.includes('Fetch failed'), `pill states are missing: ${rowsHtml.slice(0, 300)}`);
+    assert.ok(rowsHtml.includes('empty list'), 'a size-0 list does not show the muted empty state');
+    assert.ok(rowsHtml.includes('82 %') && rowsHtml.includes('114,800 / 140,000'), 'the 82 % row does not show % + counter');
+    // X = 114800+50+0 (the null-size list is excluded); Y = (140000−114800)+(100−50)+0.
+    assert.equal(els.blProgressFoot.textContent, '4 list(s) · 114,850 IPs banned · 25,250 pending');
+  } finally {
+    cleanup(); child.kill(); await mock.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Render_BlocklistBannerDoesNotDuplicateOnRepeatRenders', async () => {
+  const { els, dir, child, mock, refresh, render, cleanup } = await runUi();
+  try {
+    const snap = await refresh();
+    snap.blocklists = BL_ROWS.map((d) => ({ ...d }));
+    render(snap); render(snap); render(snap);
+    assert.equal([...els.blProgressRows.innerHTML.matchAll(/class="bl-row"/g)].length, 4, 'the banner appends instead of replacing');
+  } finally {
+    cleanup(); child.kill(); await mock.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Render_BlocklistBannerEmptyState', async () => {
+  const { els, dir, child, mock, refresh, render, cleanup } = await runUi();
+  try {
+    const snap = await refresh();
+    snap.blocklists = [];                       // also the real shape of a disabled-list cycle
+    render(snap);
+    assert.ok(els.blProgressRows.innerHTML.includes('No blocklist configured.'), `no empty state: ${els.blProgressRows.innerHTML.slice(0, 160)}`);
+    assert.equal(els.blProgressFoot.textContent, '');
+  } finally {
+    cleanup(); child.kill(); await mock.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Ui_ProgressMarkupClampsAndStates', async () => {
+  const { app, dir, child, mock, cleanup } = await runUi();
+  try {
+    assert.ok(app.progressMarkup(null).includes('—'), 'no detail → the gray dash pill');
+    const over = app.progressMarkup(blDetail({ snapshotSize: 10, owned: 12 }));
+    assert.ok(over.includes('100 %') && over.includes('full'), `owned > size must clamp to a green 100 %: ${over}`);
+    const unknown = app.progressMarkup(blDetail({ skip: 'not due', snapshotSize: null, owned: 0 }));
+    assert.ok(unknown.includes('Up to date') && !unknown.includes('track'), 'a null size shows the pill and no bar');
+    const empty = app.progressMarkup(blDetail({ snapshotSize: 0, owned: 0 }));
+    assert.ok(empty.includes('empty list') && !empty.includes('track'), 'a size-0 list shows the muted note and no bar');
+  } finally {
+    cleanup(); child.kill(); await mock.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

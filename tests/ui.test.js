@@ -542,3 +542,12 @@ test('Ui_BlocklistProgressColumnAndBannerArePaired', () => {
   for (const cls of ['.bl-progress', '.bl-row', '.bl-url', '.bl-pill'])
     assert.ok(css.includes(cls), `style.css has no ${cls} rule`);
 });
+
+// ── blocklist progress, task 4: the row-builder wiring ─────────────────────────
+test('Ui_BlocklistProgressCellsAreWiredInTheRowBuilder', () => {
+  // Both renderBlockRows paths emit the progress cell in the same position (7th, before the remove cell).
+  assert.match(appjs, /class="bl-prog" data-url=/, 'the shim innerHTML path has no progress cell');
+  assert.match(appjs, /className = 'bl-prog'/, 'the real-DOM path has no progress cell');
+  const builder = /function renderBlockRows\(\)\s*\{([\s\S]*?)\n\}/.exec(appjs)[1];
+  assert.equal([...builder.matchAll(/cell\(\)/g)].length, 8, 'the real-DOM path must append 8 cells per row');
+});

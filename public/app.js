@@ -9,6 +9,7 @@ const nf = new Intl.NumberFormat('en-US');
 const n0 = (x) => nf.format(Math.round(x));
 
 let lastCycle = null;
+let lastBlocklists = [];
 let settings = null;
 
 // Dedicated Blocklists tab: multiple imported lists, each with its own URL, schedule, global grace window, and per-cycle cap.
@@ -33,6 +34,25 @@ const cleanBlockRow = (r) => {
     capPerCycle: floor(r?.capPerCycle, 1, 200),
   };
 };
+
+// One list's progress markup — the Blocklists table cell and the dashboard banner row share it.
+// `d` is the last cycle's detail for that URL (null → nothing known yet). The percent clamps 0–100:
+// `owned` can exceed the last fetch's size (adopted/app-banned IPs the fetch never listed).
+function progressMarkup(d) {
+  if (!d) return '<span class="bl-pill dim">—</span>';
+  const pill = d.skip === 'not due' ? '<span class="bl-pill dim">Up to date</span>'
+    : d.skip === 'fetch failed' ? '<span class="bl-pill err">Fetch failed</span>'
+    : '<span class="bl-pill ok">Synced</span>';
+  if (!(d.snapshotSize > 0)) {
+    return pill + (d.snapshotSize === 0 ? ' <span class="muted">empty list</span>' : '');
+  }
+  const owned = Math.max(0, d.owned ?? 0);
+  const pct = Math.min(100, Math.max(0, Math.round((owned / d.snapshotSize) * 100)));
+  return `${pill} <span class="track"><span${pct === 100 ? ' class="full"' : ''} style="width:${pct}%"></span></span>`
+    + ` <b class="bl-pct${pct === 100 ? ' full' : ''}">${pct} %</b> <span class="muted">${n0(owned)} / ${n0(d.snapshotSize)}</span>`;
+}
+
+const progressCell = (url) => progressMarkup(lastBlocklists.find((d) => d.url === url) ?? null);
 
 function renderBlockRows() {
   const host = $('blockRows');
@@ -70,6 +90,8 @@ function renderBlockRows() {
       cap.addEventListener('input', () => { obj.capPerCycle = Math.floor(Number(cap.value)); });
       cell().appendChild(cap);
 
+      const prog = cell(); prog.className = 'bl-prog'; prog.dataset.url = String(obj.url ?? ''); prog.innerHTML = progressCell(obj.url);
+
       const rm = document.createElement('button'); rm.textContent = '×'; rm.title = 'Remove this list row (saves on Save lists)';
       rm.addEventListener('click', () => { uiLists.splice(i, 1); renderBlockRows(); $('blockMsg').textContent = 'List row removed — press Save lists to apply.'; });
       cell().appendChild(rm);
@@ -82,6 +104,7 @@ function renderBlockRows() {
         + `<td class="bl-url">${esc(String(obj.url ?? ''))}</td>`
         + `<td class="bl-scenario">${esc(String(obj.banScenario || 'blocklist/permaban'))}</td>`
         + `<td>${String(obj.refreshMinutes ?? 60)}</td><td>${String(obj.unbanMinutes ?? 1440)}</td><td>${String(obj.capPerCycle ?? 200)}</td>`
+        + `<td class="bl-prog" data-url="${esc(String(obj.url ?? ''))}">${progressCell(obj.url)}</td>`
         + '<td class="bl-remove"><button>×</button></td></tr>';
     }
   });
@@ -97,6 +120,33 @@ function collectBlocklists() {
   if (rowRefs.length === 0) return uiLists.map(cleanBlockRow).filter((r) => r.url);
   const live = rowRefs.map((r) => ({ url: r.urlInp.value, enabled: r.cb.checked, banScenario: r.scenInp.value, refreshMinutes: r.refreshInp.value, unbanMinutes: r.unbanInp.value, capPerCycle: r.capInp.value }));
   return live.map(cleanBlockRow).filter((r) => r.url);
+}
+
+// Dashboard banner: one row per configured list + a footer summing the known sizes. Painted by renderCycle
+// through guard('blProgressRows', …). Empty state when no list is configured.
+function renderBlockProgress() {
+  const rows = $('blProgressRows'), foot = $('blProgressFoot');
+  if (lastBlocklists.length === 0) {
+    rows.innerHTML = '<div class="hint muted">No blocklist configured.</div>';
+    foot.textContent = '';
+    return;
+  }
+  rows.innerHTML = lastBlocklists.map((d) =>
+    `<div class="bl-row"><span class="bl-url" title="${esc(d.url)}">${esc(d.url)}</span>${progressMarkup(d)}</div>`).join('');
+  const known = lastBlocklists.filter((d) => Number.isFinite(d.snapshotSize));
+  const banned = known.reduce((s, d) => s + Math.max(0, d.owned ?? 0), 0);
+  const pending = known.reduce((s, d) => s + Math.max(0, d.snapshotSize - Math.max(0, d.owned ?? 0)), 0);
+  foot.textContent = `${lastBlocklists.length} list(s) · ${n0(banned)} IPs banned · ${n0(pending)} pending`;
+}
+
+// In-place only: renderCycle must never rebuild the table rows — the URL/scenario/cap inputs hold
+// in-progress edits the user has not saved.
+function updateProgressCells() {
+  for (const tr of document.querySelectorAll('#blockRows tr')) {
+    const cell = tr.querySelector('td.bl-prog');
+    if (!cell) continue;
+    cell.innerHTML = progressMarkup(lastBlocklists.find((d) => d.url === cell.dataset.url) ?? null);
+  }
 }
 
 // ── views: active pill + the sticky header's page title, as in the CrowdSec Web UI top bar ───────
@@ -730,6 +780,12 @@ function renderCycle(c) {
   $('statBlockAdded').textContent = c.blocklistAdded ?? 0;
   $('statBlockUnbanned').textContent = c.blocklistUnbanned ?? 0;
 
+  // Blocklist progress: capture this cycle's per-list detail, then paint the dashboard banner and refresh
+  // the table's Progress cells in place (never rebuilding rows — in-progress input edits must survive).
+  lastBlocklists = Array.isArray(c.blocklists) ? c.blocklists : [];
+  guard('blProgressRows', renderBlockProgress);
+  guard('blockRows', updateProgressCells);
+
   guard('donut', () => renderDonut(c.dashboard.bannedIps, c.dashboard.recidivistBannedIps));
   guard('sparkline', () => renderSparkline(c.dashboard.dailyEvents));
   guard('topScenarios', () => renderBars($('topScenarios'), c.dashboard.topScenarios.map((s) => { const t = shortScenario(s.name); return [t.name, s.events, null, t.full]; })));
@@ -1099,7 +1155,7 @@ loadState();
 // the optimistic ban/unban row removal, and now the dedicated Blocklists tab rows (+ Add list / collect). `loadState` is exported too: a fresh page must paint from `/api/state` alone (no SSE frame,
 // no "Refresh now" click) — including fillSettingsForm painting the working rows from `/api/state` settings.
 // The page itself loads app.js as an ES module and ignores these; zero dependencies stay.
-export { renderCycle, guard, loadState, searchCandidate, searchBanned, fillSettingsForm, collectBlocklists, addBlockList, renderBlockRows, setBatch, appendBatch, dropCandidate, restoreCandidate, dropBanned, restoreBanned, setLayoutColumns, setWidth, resetColumnWidths, colgroupMarkup, getLayoutState, setDashboardOrder, resetLayoutAll, applyDashboardOrder, flipReorder };
+export { renderCycle, guard, progressMarkup, loadState, searchCandidate, searchBanned, fillSettingsForm, collectBlocklists, addBlockList, renderBlockRows, setBatch, appendBatch, dropCandidate, restoreCandidate, dropBanned, restoreBanned, setLayoutColumns, setWidth, resetColumnWidths, colgroupMarkup, getLayoutState, setDashboardOrder, resetLayoutAll, applyDashboardOrder, flipReorder };
 // ── test seam (harmless in a browser) ───────────────────────────────────────────────────────────────────────────────────
 // The SSE wiring runs once at module init and `es` is a const binding, so a Node harness that imports this file twice gets
 // the cached instance — its EventSource belongs to the first DOM shim — and cannot reach the second one's handlers. This
