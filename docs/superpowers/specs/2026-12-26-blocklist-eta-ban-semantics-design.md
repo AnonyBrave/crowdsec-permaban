@@ -24,7 +24,7 @@ The blocklist-progress feature (shipped same day) shows per-list progress (`owne
 - No ban-severity comparison engine: the blocklist ban is always permanent; imposition is unconditional when a foreign decision exists (a foreign permanent ban simply coexists with ours).
 - No per-list history/EMA of drain rate — ETA is a static projection from current config.
 - No footer aggregate ETA (summing ETAs across lists with different caps is meaningless).
-- No changes to the removal/unban window logic (one accepted caveat, see Rulings).
+- No changes to the removal/unban window logic; only *which decision* the removal path targets changes (Behavior 5).
 - No settings-schema change; the cycle payload only grows additively.
 
 ## Constraints
@@ -48,11 +48,12 @@ The blocklist-progress feature (shipped same day) shows per-list progress (`owne
 2. **Imposition** (same branch): the `byIp.has(ip) continue` skip is **removed** — a foreign-decision IP becomes an ordinary eligible ban: cap applies, the POST goes through the existing chunk path, `recordAutoBan` + `recordBlockBan` as any list ban. It counts in `owned` and `detail.added`.
 3. **Tracked-branch tweak**: in the tracked (`orig`) branch, the re-ban skip `byIp.has(ip)` becomes `byIp.has(ip) && this.store.isAutoBanned(ip)` — a tracked IP whose absence window closed while only a foreign decision is live gets re-banned (imposition) instead of skipped.
 4. **ETA fields** (end of `syncBlocklist`, after the owned pass): per detail, `pending = max(0, snapshotSize − owned)` and `etaSeconds = pending === 0 ? 0 : ceil(pending / max(1, capPerCycle)) × pollIntervalSeconds × 1000`; both `null` while `snapshotSize` is null. Client formats: `pending 0` or null size → nothing rendered; `< 60 min` → "≈ N min"; `< 24 h` → "≈ Xh Y"; else "≈ Nd Xh" (exact wording left to the builder, pinned by tests).
+5. **Unban targets only list bans** (removal path): the decision unbanned when an IP leaves every refreshing list must be one this app issued under a **blocklist scenario** — the configured set `{row.banScenario ?? s.banScenario}` deduped — matched against the cycle's active decisions per IP (one extra O(decisions) pass per successful cycle, same shape as the existing `byIp` build; the pipeline's `byIp` map alone is order-dependent and cannot identify ownership). A tracked IP whose only live decisions are foreign or rule-scenario gets `completeBlockUnban` without a POST: the list lifecycle releases only list bans. Foreign bans are never lifted (the 2026-12-21 coexistence decision holds), and an IP adopted from a rule ban (Behavior 1) keeps its rule ban when it leaves a list.
 
 ## Rulings (stated in conversation, approved as a package)
 
 - **Coexistence**: an imposed ban never deletes a foreign decision.
-- **Unban caveat accepted**: the removal path unbans "the decision found for the IP" (existing order-dependent `byIp.get`); on an imposed IP it may lift the foreign decision instead of ours. Consequence: the other tool's ban is lost and ours stays — the IP remains banned ("plus sévère" preserved). Rare, and the other tool re-bans next cycle if the IP is still bad in its feed. Decision-id tracking in the store was deemed not warranted.
+- **Unban safety (corrected during planning; replaces an earlier caveat ruling that would have allowed lifting foreign decisions):** the first version of this design accepted that the removal path "may lift the foreign decision instead of ours". That contradicted the 2026-12-21 coexistence product decision ("the foreign decision stays") and an existing test pinning it. Corrected to scenario-matched unban (Behavior 5): foreign and rule-scenario decisions are never lifted by list lifecycle. Cost if wrong: a row whose `banScenario` is renamed mid-flight leaves its old decisions unmatchable — those tracked IPs keep tracking until their next completion path; stale tracking, no wrong ban lifted.
 - **ETA approximations accepted**: the list is assumed stable between refreshes; the cap is not projected as shared with unbans; the 30 s error-cycle cadence is ignored (configured interval used).
 - **Tests pinning "foreign never adopted" are superseded** by this change (explicit user request): they are rewritten to pin the new semantics, not deleted.
 
@@ -61,4 +62,5 @@ The blocklist-progress feature (shipped same day) shows per-list progress (`owne
 - Exact ETA wording/thresholds rendering (compact units, English UI), pinned by tests.
 - Exact placement of the ETA string: banner row after the counter (muted), cell as a muted line under the counter — follow existing markup patterns.
 - Test seeding for foreign-decision and app-banned scenarios (existing harness patterns).
+- The `banDecision` test helper currently stamps no `scenario` (defaults to foreign-looking `''`): extend it with an optional `scenario` so own-scenario decisions can be seeded; existing unban-by-id tests' seeds must carry the row's scenario under Behavior 5.
 - Progress % semantics stay `owned / snapshotSize` — adoption and imposition naturally raise `owned`.
