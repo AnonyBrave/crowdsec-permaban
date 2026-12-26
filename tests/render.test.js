@@ -334,3 +334,62 @@ test('Ui_ProgressMarkupClampsAndStates', async () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ── blocklist ETA, task 3: fmtEta formats the pipeline's `etaSeconds` inside the shared progress markup ──
+// The client only formats, never computes: minutes = round(s/60); <60 → "≈ N min"; <1440 → "≈ Hh[ Mm]"; else
+// "≈ Dd[ Hh]" (the zero part of each pair is omitted). 0/null/absent render no segment at all — the fixtures
+// above carry no `etaSeconds`, so their pinned output must stay byte-identical.
+test('Render_ProgressMarkupFormatsEtaSegments', async () => {
+  const { app, dir, child, mock, cleanup } = await runUi();
+  try {
+    // The closing `</span>` pins the segment exactly: "≈ 1h" must not sneak past as a prefix of "≈ 1h 30m".
+    const eta = (etaSeconds) => app.progressMarkup(blDetail({ snapshotSize: 140000, owned: 114800, etaSeconds }));
+    assert.ok(eta(960).includes('≈ 16 min</span>'), `960 s must read "≈ 16 min": ${eta(960)}`);
+    assert.ok(eta(5400).includes('≈ 1h 30m</span>'), `5400 s must read "≈ 1h 30m": ${eta(5400)}`);
+    assert.ok(eta(3600).includes('≈ 1h</span>'), `3600 s must read "≈ 1h" (zero minutes omitted): ${eta(3600)}`);
+    assert.ok(eta(90000).includes('≈ 1d 1h</span>'), `90000 s must read "≈ 1d 1h" (zero hours omitted): ${eta(90000)}`);
+    for (const none of [0, null, undefined]) {
+      const html = eta(none);
+      assert.ok(!html.includes('≈'), `etaSeconds=${String(none)} must render no ETA segment: ${html}`);
+    }
+  } finally {
+    cleanup(); child.kill(); await mock.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Wiring: the segment must reach BOTH hosts that share `progressMarkup`. The banner row replaces its innerHTML on
+// every render (repeat renders must not duplicate the segment), and the table's Progress cell flips in place — the
+// row object itself must survive, because its inputs hold edits the user has not saved. The shim's
+// querySelectorAll returns nothing, so this test hands `updateProgressCells` a live row + cell and records what
+// it served: same objects across two renders = in place, no rebuild.
+test('Render_EtaSegmentReachesBannerAndCellsInPlace', async () => {
+  const { els, dir, child, mock, refresh, render, cleanup } = await runUi();
+  const realQuery = globalThis.document.querySelectorAll;
+  try {
+    const snap = await refresh();
+    snap.blocklists = [blDetail({ url: 'https://eta.test/l', snapshotSize: 1000, owned: 500, etaSeconds: 960 })];
+
+    const cell = { dataset: { url: 'https://eta.test/l' }, innerHTML: '', querySelector: (sel) => (sel === 'td.bl-prog' ? cell : null) };
+    const row = { querySelector: (sel) => (sel === 'td.bl-prog' ? cell : null) };
+    const served = [];
+    globalThis.document.querySelectorAll = (sel) => {
+      const found = sel === '#blockRows tr' ? [row] : [];
+      served.push(...found);
+      return found;
+    };
+
+    render(snap);
+    assert.ok(els.blProgressRows.innerHTML.includes('≈ 16 min'), `the banner row has no ETA segment: ${els.blProgressRows.innerHTML.slice(0, 300)}`);
+    assert.ok(cell.innerHTML.includes('≈ 16 min'), `the progress cell was not flipped in place: ${cell.innerHTML}`);
+
+    render(snap);   // second paint of the same detail: segment exactly once, row object never rebuilt
+    assert.equal([...els.blProgressRows.innerHTML.matchAll(/≈ 16 min/g)].length, 1, 'the banner duplicates the ETA segment on repeat renders');
+    assert.equal([...cell.innerHTML.matchAll(/≈ 16 min/g)].length, 1, 'the cell duplicates the ETA segment on repeat renders');
+    assert.ok(served.length >= 2 && served.every((r) => r === row), `updateProgressCells did not reuse the same row object in place: ${served.length} serves`);
+  } finally {
+    globalThis.document.querySelectorAll = realQuery;
+    cleanup(); child.kill(); await mock.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

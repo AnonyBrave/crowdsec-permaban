@@ -38,6 +38,8 @@ const cleanBlockRow = (r) => {
 // One list's progress markup — the Blocklists table cell and the dashboard banner row share it.
 // `d` is the last cycle's detail for that URL (null → nothing known yet). The percent clamps 0–100:
 // `owned` can exceed the last fetch's size (adopted/app-banned IPs the fetch never listed).
+// `d.etaSeconds` (seconds to 100 %, computed server-side; null while the size is unknown, 0 when nothing is
+// pending) only ever gets formatted here, after the counter span — 0/null/absent renders no segment at all.
 function progressMarkup(d) {
   if (!d) return '<span class="bl-pill dim">—</span>';
   const pill = d.skip === 'not due' ? '<span class="bl-pill dim">Up to date</span>'
@@ -48,8 +50,20 @@ function progressMarkup(d) {
   }
   const owned = Math.max(0, d.owned ?? 0);
   const pct = Math.min(100, Math.max(0, Math.round((owned / d.snapshotSize) * 100)));
+  const eta = d.etaSeconds > 0 ? ` <span class="muted">${fmtEta(d.etaSeconds)}</span>` : '';
   return `${pill} <span class="track"><span${pct === 100 ? ' class="full"' : ''} style="width:${pct}%"></span></span>`
-    + ` <b class="bl-pct${pct === 100 ? ' full' : ''}">${pct} %</b> <span class="muted">${n0(owned)} / ${n0(d.snapshotSize)}</span>`;
+    + ` <b class="bl-pct${pct === 100 ? ' full' : ''}">${pct} %</b> <span class="muted">${n0(owned)} / ${n0(d.snapshotSize)}</span>${eta}`;
+}
+
+// Pure formatter for the pipeline's `etaSeconds` — formatting only, never computes from list sizes.
+// minutes = round(s/60); below an hour "≈ N min", below a day "≈ Hh[ Mm]", beyond "≈ Dd[ Hh]"; the zero part
+// of each pair is omitted. Only ever called with a positive finite number (the caller's `> 0` gate).
+function fmtEta(seconds) {
+  const mins = Math.round(seconds / 60);
+  if (mins < 60) return `≈ ${mins} min`;
+  if (mins < 1440) { const h = Math.floor(mins / 60), m = mins % 60; return `≈ ${h}h${m > 0 ? ` ${m}m` : ''}`; }
+  const d = Math.floor(mins / 1440), h = Math.floor((mins % 1440) / 60);
+  return `≈ ${d}d${h > 0 ? ` ${h}h` : ''}`;
 }
 
 const progressCell = (url) => progressMarkup(lastBlocklists.find((d) => d.url === url) ?? null);
