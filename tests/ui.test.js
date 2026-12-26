@@ -362,12 +362,12 @@ test('Ui_DashboardCardsCarryDataCardKeys', () => {
   const charts = [...html.matchAll(/<div class="chart card" data-card="(\w+)">/g)].map((m) => m[1]);
   assert.deepEqual(charts, ['recidivism', 'scenarios', 'countries'],
     'the 3 chart cards carry their data-card keys in document order');
-  // The full-width sparkline card is a member of the charts group: it lives inside .charts, carries
-  // data-card="sparkline", and spans the grid — so it drags among the other chart cards like them.
+  // The full-width sparkline card is a member of the charts group: it is the first child of .charts,
+  // carries data-card="sparkline", and spans the grid — so it drags among the other chart cards.
   const fullTag = /<div class="chart card chart-full" data-card="sparkline"[^>]*>/.exec(html);
   assert.ok(fullTag, 'the sparkline card must carry data-card="sparkline" — it is draggable now');
-  const chartsOpen = html.indexOf('<div class="charts">');
-  assert.ok(html.indexOf(fullTag[0]) > chartsOpen, 'the sparkline card must live inside the .charts container');
+  assert.ok(/<div class="charts">\s+<div class="chart card chart-full" data-card="sparkline">/.test(html),
+    'the sparkline card must be the first child of .charts — containment, not just document order');
 });
 
 test('Ui_LayoutResetButtonWired', () => {
@@ -405,12 +405,19 @@ test('Ui_DashboardOrderMerge', async () => {
 
 test('Ui_DragAffordancesAreStyled', () => {
   const css = read(path.join(PUBLIC, 'style.css'));
-  assert.ok(css.includes('cursor:grab'), 'draggable cards must show the grab cursor');
-  assert.ok(css.includes('cursor:grabbing'), 'an active drag must show the grabbing cursor');
+  // Whole declarations, not substrings: 'cursor:grab' must not be satisfied by 'cursor:grabbing'.
+  assert.ok(/cursor:grab\s*[;}]/.test(css), 'draggable cards must show the grab cursor at rest');
+  assert.ok(/cursor:grabbing\s*[;}]/.test(css), 'an active drag must show the grabbing cursor');
+  // .card.kpi and .chart.card declare cursor:grab at (0,2,0); a bare .dragging (0,1,0) loses the
+  // cascade, so the grabbing cursor needs two-class selectors to win at (0,3,0).
+  assert.ok(/\.card\.kpi\.dragging,\s*\.chart\.card\.dragging\s*\{[^}]*cursor:grabbing/.test(css),
+    'the grabbing cursor must out-specify .card.kpi/.chart.card (0,2,0)');
   assert.ok(css.includes('⠿'), 'the hover handle glyph is missing');
   assert.ok(/\.dragging\b/.test(css), 'no .dragging lift styles');
   assert.ok(/\.dragging\.snap\b/.test(css), 'no .dragging.snap settle transition');
-  assert.ok(css.includes('prefers-reduced-motion'), 'animations must honour reduced motion');
+  // The specific rule, not just the media-query name (which predates the drag feature).
+  assert.ok(/@media \(prefers-reduced-motion: reduce\)\{\s*\.dragging\.snap,\s*\[data-card\]::after\s*\{\s*transition:none;\s*\}\s*\}/.test(css),
+    'the drag settle/handle transitions must be disabled under reduced motion');
 });
 
 test('Ui_CardDragLiftsAndFollowsCursor', () => {
@@ -422,6 +429,15 @@ test('Ui_CardDragLiftsAndFollowsCursor', () => {
   assert.ok(appjs.includes('function endDragVisual('), 'the lift cleanup helper must exist');
   assert.ok(wire.indexOf('endDragVisual(dragged)') > wire.indexOf('const dragged = card'), 'cleanup must run after the card is captured');
   assert.ok(/pointercancel[\s\S]*endDragVisual|endDragVisual[\s\S]*pointercancel/.test(wire), 'pointercancel must clean the lift state');
+  // A cancelled gesture was never committed — the DOM must snap back to the committed order.
+  assert.ok(/pointercancel[\s\S]*?applyDashboardOrder\(\)/.test(wire),
+    'pointercancel must snap the live-reordered DOM back to the committed order');
+  // Re-grab inside the settle/FLIP window: the new gesture invalidates the card's pending cleanups
+  // and resets its inline state, or a stale finish strips the lift mid-drag.
+  assert.ok(wire.includes('el._settleDone = null') && wire.includes('el._flipDone = null'),
+    'a new gesture must invalidate the card pending settle/FLIP cleanups');
+  assert.ok(wire.includes("el.classList.remove('snap')") && wire.includes("el.style.transition = ''"),
+    'a new gesture must reset the card snap class and inline transition');
 });
 
 test('Ui_CardDragReordersLiveWithFlip', () => {
@@ -432,4 +448,71 @@ test('Ui_CardDragReordersLiveWithFlip', () => {
   assert.ok(/dataset\.card/.test(wire) && !/before\.dataset\.card/.test(wire), 'drop commits the DOM order, not the old midpoint splice');
   const flip = /function flipReorder\([\s\S]*?\n\}/.exec(appjs)[0];
   assert.ok(flip.includes('setTimeout(done, 250)'), 'flipReorder needs a timer fallback — transitionend can be swallowed by DOM moves');
+  // Stale-round guard: a newer FLIP round replaces the token, so an old done/timer no-ops instead of
+  // clearing the new round's inverse transform mid-animation.
+  assert.ok(flip.includes('el._flipDone = token'), 'flipReorder must stamp each round with a token');
+  assert.ok(/if \(el\._flipDone !== token\) return/.test(flip), 'stale FLIP cleanups must no-op against a newer round');
+  assert.ok(flip.includes("e.propertyName !== 'transform'"), 'cleanup listeners must ignore non-transform transitionends');
+  assert.ok(/dragged\._settleDone = settleToken[\s\S]*?if \(dragged\._settleDone !== settleToken\) return/.test(wire),
+    'a stale settle must not strip a re-grabbed card mid-drag');
+});
+
+test('Ui_FlipReorderPlaysSiblingsBackAndCleansUp', async () => {
+  // Behavioural pin for the exported flipReorder: inverse-transform math, rAF playback, and the
+  // token-guarded cleanup. The string guards above cannot catch wrong math or a stale-round clobber.
+  const els = new Map();
+  const fake = (id) => {
+    if (!els.has(id)) els.set(id, { id, dataset: {}, style: {}, innerHTML: '', textContent: '',
+      classList: { add() {}, remove() {} }, listeners: {},
+      addEventListener(t, fn) { this.listeners[t] = fn; }, hasAttribute: () => false,
+      setAttribute() {}, removeAttribute() {} });
+    return els.get(id);
+  };
+  globalThis.document = { getElementById: fake, querySelectorAll: () => [], addEventListener() {} };
+  globalThis.EventSource = class { addEventListener() {} };
+  globalThis.fetch = async () => { throw new Error('offline'); };
+  const app = await import(new URL('../public/app.js', import.meta.url).href);
+  const rafQueue = [];
+  globalThis.requestAnimationFrame = (fn) => { rafQueue.push(fn); };
+  globalThis.window = { matchMedia: () => ({ matches: false }) };
+
+  const host = { offsetWidth: 300, children: [] };
+  const rectOf = (card) => ({ left: host.children.indexOf(card) * 100, top: 0, width: 100, height: 50 });
+  const mkCard = (key) => {
+    const card = { dataset: { card: key }, style: {}, offsetWidth: 100,
+      classList: { add() {}, remove() {} }, _tl: null,
+      getBoundingClientRect: () => rectOf(card),
+      addEventListener(t, fn) { this._tl = fn; } };
+    host.children.push(card);
+    return card;
+  };
+  const a = mkCard('a'), b = mkCard('b'), c = mkCard('c');   // [a,b,c] at 0/100/200
+  host.querySelectorAll = () => host.children.slice();
+  host.insertBefore = (node, ref) => {
+    host.children.splice(host.children.indexOf(node), 1);
+    host.children.splice(host.children.indexOf(ref), 0, node);
+  };
+  host.appendChild = (node) => { host.children.push(host.children.splice(host.children.indexOf(node), 1)[0]); };
+
+  app.flipReorder(host, a, () => { host.appendChild(a); });   // a → tail: b and c each shift one slot left
+  assert.equal(b.style.transition, 'none', 'inverse transforms must commit before playback');
+  assert.equal(b.style.transform, 'translate(100px, 0px)');
+  assert.equal(c.style.transform, 'translate(100px, 0px)');
+  assert.equal(a.style.transform, undefined, 'the dragged card is excluded from the FLIP — never touched');
+
+  for (const fn of rafQueue.splice(0)) fn();   // play back
+  assert.equal(b.style.transition, 'transform 160ms ease');
+  assert.equal(b.style.transform, '');
+  const staleDone = b._tl;
+  app.flipReorder(host, a, () => { host.insertBefore(a, b); });   // second round while the first is pending
+  staleDone({ propertyName: 'transform' });   // stale round: must NOT clear the new inverse transform
+  assert.equal(b.style.transition, 'none', 'a stale done must no-op against the newer round');
+  assert.equal(b.style.transform, 'translate(-100px, 0px)');
+  for (const fn of rafQueue.splice(0)) fn();   // round 2 plays back: registers the current done
+  assert.equal(b.style.transition, 'transform 160ms ease');
+  b._tl({ propertyName: 'opacity' });   // a non-transform transitionend must not clean up early
+  assert.equal(b.style.transition, 'transform 160ms ease');
+  b._tl({ propertyName: 'transform' });
+  assert.equal(b.style.transition, '', 'the current round cleans up on its transform transitionend');
+  assert.equal(b.style.transform, '');
 });

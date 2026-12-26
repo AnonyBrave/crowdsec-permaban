@@ -20,8 +20,7 @@ export const COL_DEFAULTS = {
 };
 
 // The five KPI cards and the four chart cards (the full-width sparkline first, matching its default
-// position at the top of the charts grid), in document order. The blocklist banner is anchored: it
-// carries no data-card key and never moves.
+// position at the top of the charts grid), in document order.
 export const CARD_DEFAULTS = {
   kpis: ['events', 'candidates', 'banned', 'issued', 'blocklist'],
   charts: ['sparkline', 'recidivism', 'scenarios', 'countries'],

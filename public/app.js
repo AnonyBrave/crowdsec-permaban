@@ -339,17 +339,23 @@ function flipReorder(host, dragged, mutate) {
     const r1 = el.getBoundingClientRect();
     const dx = r0.left - r1.left, dy = r0.top - r1.top;
     if (!dx && !dy) continue;
+    const token = {};
+    el._flipDone = token;   // stamp now, not at playback: a previous round's stale timer must not clear this inverse transform
     el.style.transition = 'none';
     el.style.transform = `translate(${dx}px, ${dy}px)`;
-    movedEls.push(el);
+    movedEls.push([el, token]);
   }
   if (!movedEls.length) return;
   void host.offsetWidth;   // force the inverse transforms to commit before the next frame plays them back
   requestAnimationFrame(() => {
-    for (const el of movedEls) {
+    for (const [el, token] of movedEls) {
       el.style.transition = 'transform 160ms ease';
       el.style.transform = '';
-      const done = () => { el.style.transition = ''; el.style.transform = ''; };
+      const done = (e) => {
+        if (e && e.propertyName !== 'transform') return;   // hover/border fades must not end the round early
+        if (el._flipDone !== token) return;               // a newer round owns this card now
+        el.style.transition = ''; el.style.transform = '';
+      };
       el.addEventListener('transitionend', done, { once: true });
       setTimeout(done, 250);   // fallback: a DOM move or a non-interpolable value can swallow transitionend
     }
@@ -372,6 +378,13 @@ function wireCardDrag(sel) {
     if (e.target.closest && e.target.closest('a, button')) return;   // the card's links and buttons stay clickable
     if (host.setPointerCapture) host.setPointerCapture(e.pointerId);   // keep move/up on the host even if the pointer leaves the container
     card = el; moved = false; startX = e.clientX;
+    // A new gesture invalidates this card's pending settle/FLIP cleanups and resets its inline
+    // state, so a fast re-grab never inherits a stale snap transition or gets stripped mid-drag.
+    el._settleDone = null;
+    el._flipDone = null;
+    el.classList.remove('snap');
+    el.style.transition = '';
+    el.style.transform = '';
   });
   host.addEventListener('pointermove', (e) => {
     if (!card) return;
@@ -414,11 +427,25 @@ function wireCardDrag(sel) {
     dragged.style.transform = '';
     const keys = [...host.querySelectorAll('[data-card]')].map((el) => el.dataset.card);
     setDashboardOrder(sel === '.kpis.wide' ? 'kpis' : 'charts', keys);
-    const finish = () => endDragVisual(dragged);
+    const settleToken = {};
+    dragged._settleDone = settleToken;
+    const finish = (e) => {
+      if (e && e.propertyName !== 'transform') return;   // hover/border fades must not end the settle early
+      if (dragged._settleDone !== settleToken) return;  // a re-grab owns this card now
+      endDragVisual(dragged);
+    };
     dragged.addEventListener('transitionend', finish, { once: true });
     setTimeout(finish, 200);   // fallback when no transition plays (e.g. prefers-reduced-motion)
   });
-  host.addEventListener('pointercancel', () => { if (card) endDragVisual(card); card = null; });
+  host.addEventListener('pointercancel', () => {
+    if (!card) return;
+    const cancelled = card;
+    card = null;
+    endDragVisual(cancelled);
+    // The live reorder mutated the DOM but the browser took the pointer back — the user was
+    // scrolling, not dragging. Snap the DOM back to the committed order so page and state agree.
+    applyDashboardOrder();
+  });
 }
 
 // ── state + stream ───────────────────────────────────────────────────
