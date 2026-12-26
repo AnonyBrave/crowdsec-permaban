@@ -513,15 +513,79 @@ test('BlocklistCap_AppliesTheListOverSeveralCycles', async () => {
   fs.rmSync(h.dir, { recursive: true, force: true });
 });
 
-// A decision the list did not issue is never adopted: leaving the lists must not unban someone else's ban.
-test('Blocklist_DoesNotAdoptForeignActiveDecisions', async () => {
+// A decision the list did not issue no longer holds the list back: PermaBan imposes its own permanent ban under the
+// row's scenario on top (the 2026-12-21 coexistence promise). The other half — leaving the lists must never lift
+// someone else's ban — is implemented by the removal path's scenario-matched unban (Task 2).
+test('Blocklist_ImposesPermanentBanOnForeignDecisions', async () => {
   const h = harness([banDecision(200, '7.7.7.7', new Date().toISOString())],   // active ban created outside the app
-    listSettings(), async () => '# only a foreign ban\n7.7.7.7');
+    listSettings(), async () => '7.7.7.7');
 
   const r = await h.pipeline.runCycle();
-  assert.equal(r.blocklistAdded, 0);
-  assert.equal(h.store.blockEntry('7.7.7.7'), undefined);          // not tracked → its removal can never unban id 200
-  assert.equal(h.source.calls.length, 0);
+  assert.equal(r.blocklistAdded, 1);
+  const call = h.source.calls.find((c) => c.ip === '7.7.7.7');
+  assert.ok(call, 'the foreign-decision IP receives PermaBan\'s own ban');
+  assert.equal(call.scenario, 'blocklist/permaban');                 // the row's scenario, never the foreign one
+  assert.ok(h.store.blockEntry('7.7.7.7'));                         // tracked → its removal can only unban the app's own decision
+  const d = r.blocklists.find((x) => x.url === 'https://example.test/list');
+  assert.equal(d.owned, 1);
+
+  // Review focus 1: the just-imposed IP is not re-POSTed on the next cycle — the second sighting is bookkeeping only.
+  h.store.setListSync('https://example.test/list', '2020-01-01T00:00:00.000Z');
+  const r2 = await h.pipeline.runCycle();
+  assert.equal(r2.blocklistAdded, 0);
+  assert.equal(h.source.calls.filter((c) => c.ip).length, 1);       // still exactly the one ban call from cycle 1
+
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+// An IP the app already banned (by rules) is adopted into the list's ownership without a second POST; the adoption
+// sits above the active-decision check, so a live decision never hides the IP from the list's bookkeeping.
+test('Blocklist_AdoptsAppBannedIps_WithoutRePosting', async () => {
+  const h = harness([], listSettings(), async () => '1.2.3.4\n5.6.7.8');
+  h.store.recordAutoBan('1.2.3.4', null, '', 0, 'permaban: test');   // app-banned by rules before the list saw it
+
+  const r = await h.pipeline.runCycle();
+  assert.deepEqual(h.source.calls.map((c) => c.ip), ['5.6.7.8']);    // no POST for the app-banned IP
+  const d = r.blocklists.find((x) => x.url === 'https://example.test/list');
+  assert.equal(d.owned, 2);                                          // the adopted IP counts as owned by the URL
+  assert.equal(d.added, 1);                                          // only the freshly POSTed IP was added
+  assert.ok(h.store.blockEntry('1.2.3.4'));                          // adopted into the list's ownership
+
+  // Cycle 2 (rewound stamp, same content): both IPs are tracked + present → bookkeeping only, no new ban call.
+  h.store.setListSync('https://example.test/list', '2020-01-01T00:00:00.000Z');
+  const r2 = await h.pipeline.runCycle();
+  assert.equal(r2.blocklistAdded, 0);
+  assert.deepEqual(h.source.calls.map((c) => c.ip), ['5.6.7.8']);    // no new ban call at all
+
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+// Imposition obeys the same per-cycle cap as fresh imports: a foreign-decision IP beyond the cap defers, never POSTs over it.
+test('Blocklist_ImpositionStillObeysCapPerCycle', async () => {
+  const h = harness([banDecision(200, '2.2.2.2', new Date().toISOString())],
+    listSettings({ capPerCycle: 1 }), async () => '1.1.1.1\n2.2.2.2');
+
+  const r = await h.pipeline.runCycle();
+  assert.deepEqual(h.source.calls.map((c) => c.ip), ['1.1.1.1']);    // exactly one ban call — the cap held
+  const d = r.blocklists.find((x) => x.url === 'https://example.test/list');
+  assert.equal(d.added, 1);
+  assert.equal(h.store.blockEntry('2.2.2.2'), undefined);            // deferred, never tracked → its owned stays 0
+
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+// The adoption reorder pinned: an app-banned IP whose decision is ALSO live (own or foreign) is still adopted —
+// the old loop skipped it behind the active-decision check, so the list never owned it.
+test('Blocklist_AdoptsAppBannedIp_EvenWhenItsDecisionIsLive', async () => {
+  const h = harness([banDecision(201, '1.2.3.4', new Date().toISOString())],
+    listSettings(), async () => '1.2.3.4\n5.6.7.8');
+  h.store.recordAutoBan('1.2.3.4', null, '', 0, 'permaban: test');
+
+  const r = await h.pipeline.runCycle();
+  assert.deepEqual(h.source.calls.map((c) => c.ip), ['5.6.7.8']);    // adopted, not re-POSTed
+  assert.ok(h.store.blockEntry('1.2.3.4'), 'the live decision no longer hides the app-banned IP from adoption');
+  const d = r.blocklists.find((x) => x.url === 'https://example.test/list');
+  assert.equal(d.owned, 2);
 
   fs.rmSync(h.dir, { recursive: true, force: true });
 });

@@ -147,7 +147,7 @@ export class Pipeline {
     }
 
     const byIp = (work.length > 0 || successCount > 0)
-      ? new Map(this.store.activeDecisions().map((d) => [d.ip, d]))   // "already blocked" — foreign decisions are never adopted
+      ? new Map(this.store.activeDecisions().map((d) => [d.ip, d]))   // live decisions by IP — the removal pass unbans by id; the work loop only lets an IP's OWN live ban skip a re-ban
       : null;
 
     for (const f of work) {
@@ -160,13 +160,12 @@ export class Pipeline {
         const orig = this.store.blockEntry(ip);
         if (!orig) {
           if (eligible.length >= f.remaining) { deferred.add(ip); continue; }   // cap spent this cycle: source bookkeeping stays free on re-appearance
-          if (byIp.has(ip)) continue;                        // blocked by someone else — the lists do not adopt it
-          if (this.store.isAutoBanned(ip)) { this.store.recordBlockBan(ip, f.url); continue; }   // app-banned by rules: adopt, no POST
-          eligible.push({ ip, rebanned: false });
+          if (this.store.isAutoBanned(ip)) { this.store.recordBlockBan(ip, f.url); continue; }   // app-banned (rules): adopt into the list's ownership, no POST — above the decision check so a live decision never hides it
+          eligible.push({ ip, rebanned: false });                              // impose the list's permanent ban — a foreign decision is no reason to skip
         } else {
           const wasAbsent = !!orig.removedAt;                // a global window closed by this refreshed listing
           this.store.recordBlockBan(ip, f.url);              // presence bookkeeping: join the source set / close the window (free)
-          if (!wasAbsent || byIp.has(ip)) continue;         // normal present entry, or its ban is already live on the server
+          if (!wasAbsent || (byIp.has(ip) && this.store.isAutoBanned(ip))) continue;   // normal present entry, or its own ban is already live — a foreign decision never skips the re-ban
           if (eligible.length >= f.remaining) { deferred.add(ip); continue; }
           eligible.push({ ip, rebanned: true });
         }
