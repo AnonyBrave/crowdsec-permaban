@@ -187,9 +187,25 @@ html[data-theme="light"] .chip.sky{background:#e0f2fe;color:#0369a1} html[data-t
 /* bar rows — chart panel pattern */
 .bar { display:grid; grid-template-columns: minmax(120px, 190px) 1fr auto auto; gap:10px; align-items:center; padding:4px 0; font-size:13.5px;}
 .bar .lbl{ color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.bar .track { height:9px; border-radius:9999px; background:rgba(2,6,23,.25); overflow:hidden; } html[data-theme=light] .bar .track{background:#e0f2fe}
-.bar .track span { display:block; height:100%; border-radius:9999px; background:linear-gradient(90deg,var(--p700),var(--accent)); }
+.bar .track, .bl-row .track { height:9px; border-radius:9999px; background:rgba(2,6,23,.25); overflow:hidden; } html[data-theme=light] .bar .track, html[data-theme=light] .bl-row .track{background:#e0f2fe}
+.bar .track span, .bl-row .track span { display:block; height:100%; border-radius:9999px; background:linear-gradient(90deg,var(--p700),var(--accent)); }
 .bar b{font-size:13.5px;font-variant-numeric:tabular-nums} .bar .bans{ font-size:12px;color:var(--muted);}
+
+/* ── dashboard blocklist-progress banner (static shell; app.js paints the rows) ─────
+   Full-width card between the KPI grid and the charts grid — deliberately without data-card:
+   it is not draggable and not part of the saved dashboard layout. The vertical rhythm is the
+   one `section > *` already gives every dashboard block. */
+.bl-progress h3 { margin:0 0 10px; font-size:15.5px; font-weight:700; display:flex; align-items:center; gap:8px; }
+.bl-progress h3 svg { width:20px; height:20px; color:var(--muted); flex:none; }
+/* Row rhythm reuses .bar: truncated mono URL | status pill | track | % | counter. */
+.bl-row { display:grid; grid-template-columns: minmax(140px, 1fr) auto minmax(120px, 1fr) auto auto; gap:10px; align-items:center; padding:4px 0; font-size:13.5px; }
+.bl-url { font-family:var(--font-mono); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.bl-pill { display:inline-flex; align-items:center; padding:2px 10px; border-radius:9999px; font-size:12px; font-weight:600; white-space:nowrap; }
+.bl-pill.ok { background:var(--ok-bg); color:var(--ok-fg); }
+.bl-pill.dim { background:var(--soft); color:var(--muted); }
+.bl-pill.err { background:var(--err-bg); color:var(--err-fg); }
+.bl-pct { font-variant-numeric:tabular-nums; }
+.bl-pct.full { color:var(--ok-fg); font-weight:600; }   /* 100% banned reads green; the rest keep the accent gradient */
 
 #donut text.cx { fill:#f8fafc; font-size:24px; font-weight:700;} #donut text.cx2{fill:#94a3b8;font-size:12px}
 #sparkline .ax, #sparkline text.ax { fill:#94a3b8; font-size:11px;} #sparkline .val, #sparkline text.val{fill:#cbd5e1;font-size:10.5px;text-anchor:middle}

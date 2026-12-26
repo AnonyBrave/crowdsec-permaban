@@ -14,6 +14,7 @@ const read = (p) => fs.readFileSync(p, 'utf8');
 const html = read(path.join(PUBLIC, 'index.html'));
 const appjs = read(path.join(PUBLIC, 'app.js'));
 const serverjs = read(path.join(HERE, '..', 'server.js'));
+const css = read(path.join(PUBLIC, 'style.css'));
 
 // The row fields of a cycle snapshot, straight from core/pipeline.js (`result.candidates` / `result.banned`).
 const CANDIDATE_KEYS = ['ip', 'country', 'score', 'eventCount', 'scenarioCount', 'banCount',
@@ -515,4 +516,29 @@ test('Ui_FlipReorderPlaysSiblingsBackAndCleansUp', async () => {
   b._tl({ propertyName: 'transform' });
   assert.equal(b.style.transition, '', 'the current round cleans up on its transform transitionend');
   assert.equal(b.style.transform, '');
+});
+
+// ── blocklist progress, task 3: the static pairing ─────────────────────────
+// The table header and the dashboard banner are painted by app.js (task 4); here the static halves must
+// already be in place: 8 header cells with "Progress" in the Blocklists table, the banner card between
+// the KPI grid and the charts grid with its two paint hosts, and the stylesheet carrying the row classes.
+test('Ui_BlocklistProgressColumnAndBannerArePaired', () => {
+  // The dedicated tab's table: from its section to the closing </table>.
+  const sec = html.indexOf('id="view-blocklists"');
+  const table = html.slice(sec, html.indexOf('</table>', sec));
+  // `<th[ >]` — `<thead` also starts with `<th`; the brief's count is of header cells, not the wrapper.
+  assert.equal([...table.matchAll(/<th[ >]/g)].length, 8, 'the Blocklists table must carry 8 header cells');
+  assert.match(table, /<th[^>]*>Progress<\/th>/, 'no Progress column header');
+
+  // The banner card sits between the KPI grid and the charts grid, with the two hosts app.js paints.
+  assert.ok(html.includes('id="blProgressRows"') && html.includes('id="blProgressFoot"'), 'banner hosts missing');
+  const card = html.indexOf('class="card bl-progress"');
+  const kpis = html.indexOf('class="kpis wide"');
+  const charts = html.indexOf('<div class="charts">');
+  assert.ok(card >= 0 && card > kpis && card < charts, 'the banner card must sit between the KPIs and the charts');
+  assert.match(html, /Blocklist progress/, 'banner title missing');
+
+  // The stylesheet carries the new classes (loose pins — exact rules are the implementer's).
+  for (const cls of ['.bl-progress', '.bl-row', '.bl-url', '.bl-pill'])
+    assert.ok(css.includes(cls), `style.css has no ${cls} rule`);
 });
