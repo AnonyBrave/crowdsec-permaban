@@ -146,9 +146,14 @@ export class Pipeline {
       work.push({ cfg, url, ips: pending, remaining: Math.max(1, cfg.capPerCycle), detail: result.blocklists.find((d) => d.url === url), deferred: new Set() });
     }
 
-    const byIp = (work.length > 0 || successCount > 0)
-      ? new Map(this.store.activeDecisions().map((d) => [d.ip, d]))   // live decisions by IP — the removal pass unbans by id; the work loop only lets an IP's OWN live ban skip a re-ban
-      : null;
+    // Live ban decisions grouped per IP, newest first. One activeDecisions() pass feeds both consumers: the work loop
+    // only asks `has` (an IP's OWN live ban skips a re-ban), while the removal pass reads the array to scenario-match
+    // its unban — a plain ip→decision map is order-dependent and cannot identify ownership (Behavior 5).
+    const byIp = (work.length > 0 || successCount > 0) ? new Map() : null;
+    if (byIp) for (const d of this.store.activeDecisions()) {
+      const list = byIp.get(d.ip);
+      if (list) list.push(d); else byIp.set(d.ip, [d]);
+    }
 
     for (const f of work) {
       // Classify every IP of the snapshot against the current state, then ban the eligible ones in chunks. The cap is
@@ -202,6 +207,9 @@ export class Pipeline {
       const tracked = [...this.store.blockTracked()];
       const unbanMsMax = Math.max(0, ...fetched.map((f) => f.cfg.unbanMinutes)) * 60_000;   // union rule: longest wins
       let unbansSkipped = 0;   // cap exhausted this cycle: those IPs stay tracked and the next cycle finishes them
+      // Scenario-matched unban (Behavior 5): the lifecycle may lift only a decision this app issued under a configured
+      // blocklist scenario. Foreign or rule-scenario decisions are never touched (2026-12-21 coexistence promise).
+      const ownScenarios = new Set(configs.map((c) => c.banScenario ?? s.banScenario));
 
       for (const e of tracked) {
         const relevant = fetched.filter((f) => !f.ips.has(e.ip));   // refreshing lists that all confirm this IP is missing
@@ -211,14 +219,15 @@ export class Pipeline {
         if (!entry || !entry.removedAt) continue;             // a refreshing list owns it → window closed / never stamped
         if (Date.parse(entry.removedAt) + unbanMsMax > Date.now()) continue;   // the longest grace among the downloading lists is open
 
-        const f = relevant.find((x) => x.remaining > 0);      // one of these URLs' cap pays for this unban, counted against that list
-        if (!f) { unbansSkipped++; continue; }                // no URL has room left: ownership stays with its (closed/kept) sources
-        const d = byIp.get(e.ip);
-        if (!d) {                                             // no active decision to delete → every refreshing list's ownership is done
-          this.store.completeBlockUnban(e.ip);
+        // The newest decision under one of the app's own blocklist scenarios — the only id this pass may lift.
+        const own = (byIp.get(e.ip) ?? []).find((d) => ownScenarios.has(d.scenario));
+        if (!own) {                                           // nothing of ours is live (foreign-only or no decision): the lifecycle is done —
+          this.store.completeBlockUnban(e.ip);               // pure bookkeeping, no POST, no cap spent
           continue;
         }
-        const r = await this.source.unban(d.id);
+        const f = relevant.find((x) => x.remaining > 0);      // one of these URLs' cap pays for this unban, counted against that list
+        if (!f) { unbansSkipped++; continue; }                // no URL has room left: ownership stays with its (closed/kept) sources
+        const r = await this.source.unban(own.id);
         if (r.success) {
           this.store.completeBlockUnban(e.ip);
           unbannedAll.push(e.ip); f.remaining--; f.detail.unbanned++;
@@ -237,6 +246,17 @@ export class Pipeline {
     for (const e of this.store.blockTracked())
       for (const u of e.sources) ownedBy.set(u, (ownedBy.get(u) ?? 0) + 1);
     for (const d of result.blocklists) d.owned = ownedBy.get(d.url) ?? 0;
+
+    // Per-list ETA for the progress UI — additive fields old builds ignore: `pending` = snapshot IPs this app does not
+    // own yet, `etaSeconds` = pending / capPerCycle rounded up, in poll seconds. Both null while the size is unknown
+    // (never fetched successfully); 0 when nothing is pending — the client formats, never computes, so no
+    // NaN/negative/infinite can render (owned > size clamps to 0; a missing/zero cap floors at 1).
+    const pollMs = Math.max(5, s.pollIntervalSeconds ?? 60) * 1000;
+    for (const d of result.blocklists) {
+      const cfg = configs.find((c) => c.url === d.url);   // every detail is built from a config row
+      d.pending = d.snapshotSize === null ? null : Math.max(0, d.snapshotSize - (d.owned ?? 0));
+      d.etaSeconds = d.pending === null ? null : d.pending === 0 ? 0 : Math.ceil(d.pending / Math.max(1, cfg.capPerCycle)) * (pollMs / 1000);
+    }
 
     result.blocklistAdded = addedAll.length;
     result.blocklistUnbanned = unbannedAll.length;

@@ -22,8 +22,11 @@ const settings = (over = {}) => ({
 
 const alert = (id, ip, eventsCount, scenario, ts, country) =>
   ({ source: 'crowdsec', kind: 'alert', id, ip, ts, country, scenario, eventsCount });
-const banDecision = (id, ip, ts, { expired = false, country = '' } = {}) =>
-  ({ source: 'crowdsec', kind: 'decision', id, ip, ts, decisionType: 'ban', decisionAction: 'ban', expired, country });
+// `scenario` defaults to '' — the foreign-looking empty scenario a seeded decision carries when the test does not
+// name one. The removal path's scenario-matched unban only lifts decisions under a configured blocklist scenario,
+// so tests that expect an unban seed the banning row's own scenario (the helper keeps every existing call site working).
+const banDecision = (id, ip, ts, { expired = false, country = '', scenario = '' } = {}) =>
+  ({ source: 'crowdsec', kind: 'decision', id, ip, ts, decisionType: 'ban', decisionAction: 'ban', expired, country, scenario });
 
 // `serverBans` is the server-side ground truth for the pre-POST check (`findActiveBans` in core/source.js): a map
 // ip → scenarios of the active bans LAPI currently holds for that IP. The pipeline adopts only when one of
@@ -402,10 +405,11 @@ test('BlocklistSchedule_RefreshesOnlyWhenDue_AndUnbansAfterTheConfiguredWindow',
   await h.pipeline.runCycle();                                  // cycle 1: both IPs banned, schedule stamped under URL_A
   assert.equal(fetchCalls.length, 1);
 
-  // The live LAPI now lists the two decisions — this is what an unban-by-id lookup reads.
+  // The live LAPI now lists the two decisions — this is what an unban-by-id lookup reads. Both carry the banning
+  // row's scenario: the scenario-matched removal pass lifts only decisions under a configured blocklist scenario.
   h.source.setEvents([
-    banDecision(100, '198.51.100.4', new Date().toISOString()),
-    banDecision(101, '5.6.7.8', new Date().toISOString()),
+    banDecision(100, '198.51.100.4', new Date().toISOString(), { scenario: 'blocklist/permaban' }),
+    banDecision(101, '5.6.7.8', new Date().toISOString(), { scenario: 'blocklist/permaban' }),
   ]);
 
   const r2 = await h.pipeline.runCycle();                       // same URL, window not elapsed → no download
@@ -478,11 +482,13 @@ test('BlocklistDetail_OwnedDropsWhenTheUnbanCompletes', async () => {
   const r1 = await h.pipeline.runCycle();
   assert.deepEqual([r1.blocklists[0].snapshotSize, r1.blocklists[0].owned], [2, 2]);
 
-  // The live LAPI now lists the two decisions — this is what an unban-by-id lookup reads. Without them the
-  // absence pass takes the no-decision path (completeBlockUnban without a server call) and counts no unban.
+  // The live LAPI now lists the two decisions — this is what an unban-by-id lookup reads, under the banning row's
+  // scenario: the scenario-matched removal pass lifts only decisions under a configured blocklist scenario. Without
+  // a matching decision the absence pass takes the no-decision path (completeBlockUnban without a server call) and
+  // counts no unban.
   h.source.setEvents([
-    banDecision(100, '198.51.100.4', new Date().toISOString()),
-    banDecision(101, '5.6.7.8', new Date().toISOString()),
+    banDecision(100, '198.51.100.4', new Date().toISOString(), { scenario: 'blocklist/permaban' }),
+    banDecision(101, '5.6.7.8', new Date().toISOString(), { scenario: 'blocklist/permaban' }),
   ]);
 
   h.store.setListSync('https://example.test/list', '2020-01-01T00:00:00.000Z');   // due again
@@ -491,6 +497,44 @@ test('BlocklistDetail_OwnedDropsWhenTheUnbanCompletes', async () => {
   assert.equal(r2.blocklists[0].snapshotSize, 1);
   assert.equal(r2.blocklists[0].owned, 1, 'the unbanned IP left the ownership count');
   fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+// Per-list ETA (additive detail fields the progress UI only formats): `pending` = snapshot IPs the app does not own
+// yet, `etaSeconds` = pending / capPerCycle rounded up, in poll seconds. Hand-computed: cap 2, 10 IPs → cycle 1 bans
+// 2, pending 8, eta ceil(8/2) × 60 s = 240; cycle 2 drains 2 more, pending 6, eta 180.
+test('BlocklistEta_PendingAndSecondsPerCycle', async () => {
+  const h = harness([], listSettings({ capPerCycle: 2 }), async () => listIps(10));
+
+  const r1 = await h.pipeline.runCycle();
+  const d1 = r1.blocklists.find((x) => x.url === 'https://example.test/list');
+  assert.equal(d1.pending, 8, '10 listed, 2 banned within cap → 8 still pending');
+  assert.equal(d1.etaSeconds, 240, 'ceil(8/2) cycles × 60 s poll');
+
+  h.store.setListSync('https://example.test/list', '2020-01-01T00:00:00.000Z');   // due again: the remainder drains at cap
+  const r2 = await h.pipeline.runCycle();
+  const d2 = r2.blocklists.find((x) => x.url === 'https://example.test/list');
+  assert.equal(d2.pending, 6);
+  assert.equal(d2.etaSeconds, 180);
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+// The two ends of the ETA scale: nothing pending renders 0 (not null, not NaN), and a list never fetched successfully
+// has no size to count from → both fields null (the UI renders nothing rather than a bogus number).
+test('BlocklistEta_ZeroPendingAndNullSize', async () => {
+  const h = harness([], listSettings({ capPerCycle: 200 }), async () => listIps(10));
+  const r = await h.pipeline.runCycle();
+  const d = r.blocklists.find((x) => x.url === 'https://example.test/list');
+  assert.equal(d.pending, 0, 'every listed IP banned within cap → nothing pending');
+  assert.equal(d.etaSeconds, 0);
+  fs.rmSync(h.dir, { recursive: true, force: true });
+
+  const h2 = harness([], listSettings(), async () => { throw new Error('x'); });
+  const r2 = await h2.pipeline.runCycle();
+  const d2 = r2.blocklists.find((x) => x.url === 'https://example.test/list');
+  assert.equal(d2.snapshotSize, null, 'a failed fetch leaves no size');
+  assert.equal(d2.pending, null);
+  assert.equal(d2.etaSeconds, null);
+  fs.rmSync(h2.dir, { recursive: true, force: true });
 });
 
 // The cap keeps one cycle's API load bounded on a big list; the remainder lands on the next real fetch. Each URL owns its own cap, and entries
@@ -609,7 +653,9 @@ test('BlocklistsUnion_PresenceProtects_AndLongestGraceWinsTheGlobalWindow', asyn
   assert.equal(r1.blocklistAdded, 1);
   assert.deepEqual(h.source.calls.map((c) => c.ip), [IP]);          // exactly one permanent ban for two lists claiming it
   assert.equal(h.source.calls[0].scenario, 'blocklist/abuseA');     // row A (the URL that banned the fresh IP) used its own configured scenario
-  h.source.setEvents([banDecision(10, IP, new Date().toISOString())]);   // the live LAPI now shows a decision: unban lookups read this
+  // The live LAPI now shows a decision: unban lookups read this. Row A issued the ban, so it carries row A's scenario —
+  // the scenario-matched removal pass lifts only decisions under a configured blocklist scenario.
+  h.source.setEvents([banDecision(10, IP, new Date().toISOString(), { scenario: 'blocklist/abuseA' })]);
 
   contents.set(A, '');                                             // cycle 2: row A refreshes WITHOUT the IP; row B presence keeps the entry protected
   h.store.setListSync(A, OLD); h.store.setListSync(B, OLD);        // force both URLs' own schedule stamps into the past (same rows)
@@ -634,6 +680,36 @@ test('BlocklistsUnion_PresenceProtects_AndLongestGraceWinsTheGlobalWindow', asyn
   assert.ok(h.source.calls.some((c) => c.unban === 10));           // by the decision id live in the store — ownership pass, not a foreign ban
   assert.equal(h.store.blockEntry(IP), undefined);                 // completeBlockUnban drops the entry and the app-ban flag together
 
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+// The removal half of the coexistence promise (Behavior 5): leaving the lists must never lift a ban the app did not
+// issue. Cycle 1 imposes on the foreign decision (Task 1); when the IP leaves the list and the window runs out, the
+// scenario-matched unban finds no own decision → the entry completes as bookkeeping: no unban POST of any id, the
+// foreign decision stays live on the server.
+test('BlocklistUnban_NeverLiftsForeignBansOnRemoval', async () => {
+  const OLD = '2020-01-01T00:00:00.000Z';
+  let content = '7.7.7.7';
+  const h = harness([banDecision(200, '7.7.7.7', new Date().toISOString())],   // active ban created outside the app
+    listSettings(), async () => content);
+
+  await h.pipeline.runCycle();                                   // cycle 1: imposition — the foreign decision stays live, the app's own ban is POSTed and the IP tracked
+  assert.ok(h.store.blockEntry('7.7.7.7'));
+
+  content = '';                                                  // cycle 2: the refreshed list no longer claims the IP → the global absence window opens
+  h.store.setListSync('https://example.test/list', OLD);
+  const r2 = await h.pipeline.runCycle();
+  assert.equal(r2.blocklistUnbanned, 0, 'the 1440-minute window is nowhere near over');
+  assert.ok(h.store.blockEntry('7.7.7.7')?.removedAt);
+
+  h.store.blockEntry('7.7.7.7').removedAt = OLD;                 // simulate that long window as fully run out
+  h.store.setListSync('https://example.test/list', OLD);
+  const r3 = await h.pipeline.runCycle();                        // final cycle: absence confirmed, window elapsed → the removal pass decides
+  assert.ok(!h.source.calls.some((c) => c.unban !== undefined),
+    `no unban call of any id — the foreign ban must survive: ${JSON.stringify(h.source.calls)}`);
+  assert.equal(h.store.blockEntry('7.7.7.7'), undefined, 'completeBlockUnban drops the entry without a POST');
+  assert.ok(h.source.calls.every((c) => c.scenario === undefined || c.scenario !== ''),
+    `the foreign scenario never appears in any call: ${JSON.stringify(h.source.calls)}`);
   fs.rmSync(h.dir, { recursive: true, force: true });
 });
 
@@ -812,6 +888,10 @@ test('BlocklistUnbansOverCap_ReportsProgress_WithoutCrashingTheCycle', async () 
   const r1 = await h.pipeline.runCycle();
   assert.equal(r1.blocklistAdded, 1);
 
+  // The live LAPI now lists cycle 1's ban as a decision under the row's scenario: the scenario-matched removal pass
+  // lifts only own-scenario decisions, and the cap-skipped unban needs one live to stay due.
+  h.source.setEvents([banDecision(500, '9.9.9.1', new Date().toISOString(), { scenario: 'blocklist/permaban' })]);
+
   h.store.setListSync(URL_A, '2020-01-01T00:00:00.000Z');
   // Cycle 2: the cap pays for 9.9.9.2's ban; 9.9.9.1's unban is due but no URL has cap left — the "still due"
   // line must go through the pipeline's own seam instead of throwing.
@@ -823,7 +903,6 @@ test('BlocklistUnbansOverCap_ReportsProgress_WithoutCrashingTheCycle', async () 
 
   // Next cycle finishes it: a fresh cap pays for the unban by the decision id live in the store.
   h.store.setListSync(URL_A, '2020-01-01T00:00:00.000Z');
-  h.source.setEvents([banDecision(500, '9.9.9.1', new Date().toISOString())]);
   const r3 = await h.pipeline.runCycle();
   assert.ok(h.source.calls.some((c) => c.unban === 500));
   assert.equal(h.store.blockEntry('9.9.9.1'), undefined);
