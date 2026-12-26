@@ -210,6 +210,11 @@ html[data-theme="light"] .chip.sky{background:#e0f2fe;color:#0369a1} html[data-t
 .bl-pct.full { color:var(--ok-fg); font-weight:600; }   /* 100% banned reads green; the rest keep the accent gradient */
 .bl-row .muted, .bl-prog .muted { color:var(--muted); font-size:12px; }
 .bl-row .track span.full, .bl-prog .track span.full { background:var(--ok-fg); }
+/* Inside a table cell the track is an INLINE box by default: height:9px/overflow:hidden do not apply to
+   it, and the fill's height:100% resolves against the auto-height <td> → 0px. Blockify it with a fixed
+   width (the banner grid gives the track minmax(120px,1fr); 70px keeps the cell on one line:
+   pill | bar | % | counter) so the fill's height:100%/width:% resolve against the track itself. */
+.bl-prog .track { display:inline-block; vertical-align:middle; width:70px; }
 
 #donut text.cx { fill:#f8fafc; font-size:24px; font-weight:700;} #donut text.cx2{fill:#94a3b8;font-size:12px}
 #sparkline .ax, #sparkline text.ax { fill:#94a3b8; font-size:11px;} #sparkline .val, #sparkline text.val{fill:#cbd5e1;font-size:10.5px;text-anchor:middle}
