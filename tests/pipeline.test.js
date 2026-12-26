@@ -435,6 +435,64 @@ test('BlocklistSchedule_RefreshesOnlyWhenDue_AndUnbansAfterTheConfiguredWindow',
   fs.rmSync(h.dir, { recursive: true, force: true });
 });
 
+test('BlocklistDetail_CarriesSnapshotSizeAndOwned', async () => {
+  const h = harness([], listSettings(), async () => '198.51.100.4\n5.6.7.8\nbogus line\n172.20.1.5');
+  const r = await h.pipeline.runCycle();
+  const d = r.blocklists.find((x) => x.url === 'https://example.test/list');
+  assert.equal(d.snapshotSize, 2, 'the parsed count of public IPs only');
+  assert.equal(d.owned, 2, 'both banned IPs are owned by the URL');
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('BlocklistDetail_NotDueAndFetchFailed_KeepTheLastKnownSize', async () => {
+  let calls = 0;
+  const h = harness([], listSettings(), async () => {
+    calls++;
+    if (calls === 1) return '198.51.100.4\n5.6.7.8';
+    throw new Error('bad HTTP day');
+  });
+  const r1 = await h.pipeline.runCycle();
+  assert.equal(r1.blocklists[0].snapshotSize, 2);
+
+  // Cycle 2: not due — the stored size and the ownership stand, no fetch.
+  const r2 = await h.pipeline.runCycle();
+  assert.equal(r2.blocklists[0].skip, 'not due');
+  assert.equal(r2.blocklists[0].snapshotSize, 2);
+  assert.equal(r2.blocklists[0].owned, 2);
+
+  // Cycle 3: the schedule is due again but the fetch fails — last known size survives (spec: size known → bar stays).
+  h.store.setListSync('https://example.test/list', '2020-01-01T00:00:00.000Z');
+  const r3 = await h.pipeline.runCycle();
+  assert.equal(r3.blocklists[0].skip, 'fetch failed');
+  assert.equal(r3.blocklists[0].snapshotSize, 2);
+  assert.equal(r3.blocklists[0].owned, 2);
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
+test('BlocklistDetail_OwnedDropsWhenTheUnbanCompletes', async () => {
+  const calls = [];
+  const h = harness([], listSettings({ unbanMinutes: 0 }), async () => {
+    calls.push(1);
+    return calls.length === 1 ? '198.51.100.4\n5.6.7.8' : '198.51.100.4';   // cycle 2: the list dropped 5.6.7.8
+  });
+  const r1 = await h.pipeline.runCycle();
+  assert.deepEqual([r1.blocklists[0].snapshotSize, r1.blocklists[0].owned], [2, 2]);
+
+  // The live LAPI now lists the two decisions — this is what an unban-by-id lookup reads. Without them the
+  // absence pass takes the no-decision path (completeBlockUnban without a server call) and counts no unban.
+  h.source.setEvents([
+    banDecision(100, '198.51.100.4', new Date().toISOString()),
+    banDecision(101, '5.6.7.8', new Date().toISOString()),
+  ]);
+
+  h.store.setListSync('https://example.test/list', '2020-01-01T00:00:00.000Z');   // due again
+  const r2 = await h.pipeline.runCycle();
+  assert.equal(r2.blocklistUnbanned, 1, 'the absence window is 0 → the unban runs this cycle');
+  assert.equal(r2.blocklists[0].snapshotSize, 1);
+  assert.equal(r2.blocklists[0].owned, 1, 'the unbanned IP left the ownership count');
+  fs.rmSync(h.dir, { recursive: true, force: true });
+});
+
 // The cap keeps one cycle's API load bounded on a big list; the remainder lands on the next real fetch. Each URL owns its own cap, and entries
 // already tracked (and present) are skipped — presence bookkeeping is free, cap gates network bans/unbans. Tests force the immediate refetch by
 // moving that URL's schedule stamp in `state.json` into the past, the same mechanism a restart/next-cycle uses for a row whose interval elapsed.

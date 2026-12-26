@@ -108,7 +108,8 @@ export class Pipeline {
       const url = cfg.url;
       const refreshMs = Math.max(1, cfg.refreshMinutes) * 60_000;
       const lastAt = this.store.listSyncAt(url);
-      const detail = { url, enabled: true, syncAt: lastAt ?? null, added: 0, unbanned: 0, skip: null };
+      const detail = { url, enabled: true, syncAt: lastAt ?? null, added: 0, unbanned: 0, skip: null,
+        snapshotSize: this.store.listSizeAt(url) ?? null };   // the last successful fetch's parsed count — not-due and fetch-failed rows keep it
       result.blocklists.push(detail);
 
       const last = Number.isFinite(Date.parse(lastAt ?? '')) ? Date.parse(lastAt) : null;
@@ -122,6 +123,8 @@ export class Pipeline {
       const nowIso = new Date().toISOString();
       const ips = parseBlocklist(text);
       this.store.setListSync(url, nowIso);   // schedule stamp only for a real fetch
+      this.store.setListSize(url, ips.size);   // stamp the parsed size alongside the schedule stamp (parseBlocklist returns a Set)
+      detail.snapshotSize = ips.size;
       detail.syncAt = nowIso;
       fetched.push({ cfg, url, ips, remaining: Math.max(1, cfg.capPerCycle), detail });
     }
@@ -227,6 +230,14 @@ export class Pipeline {
       if (unbansSkipped > 0)
         this.progress(`Blocklist unbans: ${unbansSkipped} IP(s) still due but over this cycle's cap — they stay tracked and continue next cycle.`);
     }
+
+    // Ownership count for the progress UI: one pass over the tracked entries (a 140k list must stay cheap),
+    // counting how many each URL still claims. An entry whose sources no longer include the URL is gone
+    // from its count by construction — absence bookkeeping strips the source.
+    const ownedBy = new Map();
+    for (const e of this.store.blockTracked())
+      for (const u of e.sources) ownedBy.set(u, (ownedBy.get(u) ?? 0) + 1);
+    for (const d of result.blocklists) d.owned = ownedBy.get(d.url) ?? 0;
 
     result.blocklistAdded = addedAll.length;
     result.blocklistUnbanned = unbannedAll.length;
