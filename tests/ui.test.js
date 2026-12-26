@@ -400,3 +400,13 @@ test('Ui_DashboardOrderMerge', async () => {
   app.setDashboardOrder('kpis', ['events', 'candidates', 'banned', 'issued', 'blocklist']);   // leave the defaults behind
   app.applyDashboardOrder();   // shim: the querySelector guard makes it a no-op — the point is that it does not throw
 });
+
+test('Ui_DragAffordancesAreStyled', () => {
+  const css = read(path.join(PUBLIC, 'style.css'));
+  assert.ok(css.includes('cursor:grab'), 'draggable cards must show the grab cursor');
+  assert.ok(css.includes('cursor:grabbing'), 'an active drag must show the grabbing cursor');
+  assert.ok(css.includes('⠿'), 'the hover handle glyph is missing');
+  assert.ok(/\.dragging\b/.test(css), 'no .dragging lift styles');
+  assert.ok(/\.dragging\.snap\b/.test(css), 'no .dragging.snap settle transition');
+  assert.ok(css.includes('prefers-reduced-motion'), 'animations must honour reduced motion');
+});

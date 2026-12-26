@@ -148,8 +148,17 @@ section > * { margin-bottom:24px; }
 /* ── cards, panels & KPI grid (rounded-lg + shadow-sm + border pattern) ─── */
 .card { background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:18px; }
 .kpis.wide { display:grid; gap:16px; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
-.card.kpi { display:flex; flex-direction:column; align-items:flex-start; text-align:left; gap:2px; transition:border-color .18s; cursor:default; padding:16px; }
+.card.kpi { display:flex; flex-direction:column; align-items:flex-start; text-align:left; gap:2px; transition:border-color .18s; cursor:grab; padding:16px; }
 .card.kpi:hover { border-color:rgba(2,132,197,.45); }
+/* Drag affordances: a draggable card announces itself — grab cursor at rest, a ⠿ handle on hover
+   (::after so it survives reorders; pointer-events:none so the press always reaches the card),
+   and a lifted state while the pointer drags it. The settle transition only runs under .snap, so
+   the follow phase stays instant. */
+[data-card] { position:relative; }
+[data-card]::after { content:'⠿'; position:absolute; top:6px; right:10px; font-size:13px; line-height:1; color:var(--muted); opacity:0; transition:opacity .15s; pointer-events:none; }
+[data-card]:hover::after { opacity:.65; }
+.dragging { cursor:grabbing; z-index:5; box-shadow:0 10px 24px rgba(0,0,0,.45); scale:1.02; }
+.dragging.snap { transition:transform 160ms ease; }
 .chip{ width:38px;height:38px;border-radius:10px; display:flex;align-items:center;justify-content:center; margin-bottom:8px; }
 .chip svg{width:22px;height:22px} .chip.sky{background:rgba(56,189,248,.18);color:#38bdf8} .chip.sky2{background:rgba(2,132,197,.2);color:#7dd3fc}
 .chip.amber{background:rgba(245,158,11,.16);color:#fbbf24} .chip.red{background:rgba(239,68,68,.16);color:#ef4444} .chip.green{background:rgba(34,197,94,.15);color:#22c55e}
@@ -165,6 +174,7 @@ html[data-theme="light"] .chip.sky{background:#e0f2fe;color:#0369a1} html[data-t
 .hint a.dl:hover { text-decoration:underline; text-underline-offset:3px; }
 
 .charts { display:grid; gap:16px; grid-template-columns: repeat(auto-fit,minmax(300px,1fr)); align-items:start; }
+.chart.card { cursor:grab; }
 .chart-full { margin-bottom:0; } .chart-body{ margin-top:8px; background:rgba(2,6,23,.18); border-radius:.5rem; padding:8px;} html[data-theme=light] .chart-body{background:#f8fafc}
 .chart h3 { margin:0 0 4px; font-size:15.5px; font-weight:700; color:var(--text); display:flex; align-items:center; gap:8px;}
 .chart h3 svg{width:20px;height:20px;color:var(--muted)} .chart svg{max-width:100%;height:auto}
@@ -270,3 +280,5 @@ td .mini, td [data-unban]{margin-left:auto}
 @keyframes pulse { 0%,100%{opacity:.55} 50%{opacity:1}}
 @media (max-width: 900px){ #app{grid-template-columns:1fr; grid-template-areas:"top" "banner" "main"} #sidebar{position:relative; order:-1;} .sidenav{flex-direction:row; overflow-x:auto} #sidebar button{width:auto; padding:12px; flex:none} #sidebar button svg{width:20px;height:20px}.side-foot{display:none}.big{font-size:24px} }
 @media (max-width: 640px){ .kpis.wide{grid-template-columns:repeat(2,1fr)} table.grid th,table.grid td{padding:8px 12px} }
+/* Reduced motion: the settle transition and the handle fade are decoration — honour the OS setting. */
+@media (prefers-reduced-motion: reduce){ .dragging.snap, [data-card]::after { transition:none; } }
