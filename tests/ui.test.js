@@ -421,3 +421,11 @@ test('Ui_CardDragLiftsAndFollowsCursor', () => {
   assert.ok(wire.indexOf('endDragVisual(dragged)') > wire.indexOf('const dragged = card'), 'cleanup must run after the card is captured');
   assert.ok(/pointercancel[\s\S]*endDragVisual|endDragVisual[\s\S]*pointercancel/.test(wire), 'pointercancel must clean the lift state');
 });
+
+test('Ui_CardDragReordersLiveWithFlip', () => {
+  assert.ok(/function flipReorder\(/.test(appjs), 'no flipReorder helper');
+  const wire = new RegExp('function wireCardDrag\\([\\s\\S]*?\\n\\}').exec(appjs)[0];
+  assert.ok(wire.includes('flipReorder('), 'the drag must reorder siblings live through flipReorder');
+  assert.ok(wire.includes("classList.add('snap')"), 'the drop must settle with the snap transition');
+  assert.ok(/dataset\.card/.test(wire) && !/before\.dataset\.card/.test(wire), 'drop commits the DOM order, not the old midpoint splice');
+});

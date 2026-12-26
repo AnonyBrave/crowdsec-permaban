@@ -326,9 +326,39 @@ function endDragVisual(el) {
   document.body.style.userSelect = '';
 }
 
-// Card drag-reorder: press a card, move past 4px, drop between siblings by their horizontal midpoints.
-// A press that lands on a link or button inside a card never starts a drag (the raw-history download stays
-// clickable), and the sparkline card carries no data-card, so it is neither dragged nor dropped.
+// FLIP around a DOM mutation of the [data-card] siblings inside host: snapshot every rect, run the
+// mutation, then play each moved card back from where it was to where it now is (160ms). The dragged
+// card is excluded — it carries its own cursor-following transform. Reduced motion: mutate silently.
+function flipReorder(host, dragged, mutate) {
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) { mutate(); return; }
+  const els = [...host.querySelectorAll('[data-card]')].filter((el) => el !== dragged);
+  const rects = new Map(els.map((el) => [el, el.getBoundingClientRect()]));
+  mutate();
+  const movedEls = [];
+  for (const [el, r0] of rects) {
+    const r1 = el.getBoundingClientRect();
+    const dx = r0.left - r1.left, dy = r0.top - r1.top;
+    if (!dx && !dy) continue;
+    el.style.transition = 'none';
+    el.style.transform = `translate(${dx}px, ${dy}px)`;
+    movedEls.push(el);
+  }
+  if (!movedEls.length) return;
+  void host.offsetWidth;   // force the inverse transforms to commit before the next frame plays them back
+  requestAnimationFrame(() => {
+    for (const el of movedEls) {
+      el.style.transition = 'transform 160ms ease';
+      el.style.transform = '';
+      el.addEventListener('transitionend', () => { el.style.transition = ''; el.style.transform = ''; }, { once: true });
+    }
+  });
+}
+
+// Card drag-reorder: press a card, move past 4px, and the card follows the cursor while the siblings
+// make room live (FLIP) as the pointer crosses their midpoints. On release the card settles into its
+// slot (snap) and the live DOM order is committed. A press that lands on a link or button inside a
+// card never starts a drag (the raw-history download stays clickable), and the sparkline card carries
+// no data-card, so it is neither dragged nor dropped.
 function wireCardDrag(sel) {
   if (typeof document.querySelector !== 'function') return;   // offline shim: no real nodes to drag
   const host = document.querySelector(sel);
@@ -350,26 +380,41 @@ function wireCardDrag(sel) {
       card.classList.add('dragging');
       document.body.style.userSelect = 'none';
     }
-    card.style.transform = `translate(${e.clientX - p0.x}px, ${e.clientY - p0.y}px)`;
-  });
-  host.addEventListener('pointerup', (e) => {
-    if (!card) return;
-    const dragged = card, wasMoved = moved;
-    card = null;
-    endDragVisual(dragged);
-    if (!wasMoved) return;
-    // Drop index from the siblings' midpoints: the dragged card lands before the first midpoint past the pointer.
+    // Live reorder: the card takes the slot before the first sibling whose midpoint is past the
+    // pointer; the siblings FLIP around it and the card's own transform is corrected for the
+    // layout shift, so it stays glued to the cursor.
     const sibs = [...host.querySelectorAll('[data-card]')];
-    const keys = sibs.map((el) => el.dataset.card);
     const before = sibs.find((el) => {
-      if (el === dragged) return false;
+      if (el === card) return false;
       const r = el.getBoundingClientRect();
       return e.clientX < r.left + r.width / 2;
     });
-    keys.splice(keys.indexOf(dragged.dataset.card), 1);
-    if (before) keys.splice(keys.indexOf(before.dataset.card), 0, dragged.dataset.card);
-    else keys.push(dragged.dataset.card);
+    const currentIndex = sibs.indexOf(card);
+    const targetIndex = before ? sibs.indexOf(before) : sibs.length - 1;
+    if (currentIndex !== targetIndex) {
+      card.style.transform = '';
+      const oldLayout = card.getBoundingClientRect();
+      flipReorder(host, card, () => { if (before) host.insertBefore(card, before); else host.appendChild(card); });
+      const newLayout = card.getBoundingClientRect();
+      p0.x += newLayout.left - oldLayout.left;
+      p0.y += newLayout.top - oldLayout.top;
+    }
+    card.style.transform = `translate(${e.clientX - p0.x}px, ${e.clientY - p0.y}px)`;
+  });
+  host.addEventListener('pointerup', () => {
+    if (!card) return;
+    const dragged = card, wasMoved = moved;
+    card = null;
+    if (!wasMoved) { endDragVisual(dragged); return; }   // a plain click: nothing moved, nothing to settle
+    // Settle: play the snap transition from where the cursor left the card to its slot (the card
+    // keeps .dragging until the settle ends), commit the live DOM order, then clean up.
+    dragged.classList.add('snap');
+    dragged.style.transform = '';
+    const keys = [...host.querySelectorAll('[data-card]')].map((el) => el.dataset.card);
     setDashboardOrder(sel === '.kpis.wide' ? 'kpis' : 'charts', keys);
+    const finish = () => endDragVisual(dragged);
+    dragged.addEventListener('transitionend', finish, { once: true });
+    setTimeout(finish, 200);   // fallback when no transition plays (e.g. prefers-reduced-motion)
   });
   host.addEventListener('pointercancel', () => { if (card) endDragVisual(card); card = null; });
 }
@@ -1025,7 +1070,7 @@ loadState();
 // the optimistic ban/unban row removal, and now the dedicated Blocklists tab rows (+ Add list / collect). `loadState` is exported too: a fresh page must paint from `/api/state` alone (no SSE frame,
 // no "Refresh now" click) — including fillSettingsForm painting the working rows from `/api/state` settings.
 // The page itself loads app.js as an ES module and ignores these; zero dependencies stay.
-export { renderCycle, guard, loadState, searchCandidate, searchBanned, fillSettingsForm, collectBlocklists, addBlockList, renderBlockRows, setBatch, appendBatch, dropCandidate, restoreCandidate, dropBanned, restoreBanned, setLayoutColumns, setWidth, resetColumnWidths, colgroupMarkup, getLayoutState, setDashboardOrder, resetLayoutAll, applyDashboardOrder };
+export { renderCycle, guard, loadState, searchCandidate, searchBanned, fillSettingsForm, collectBlocklists, addBlockList, renderBlockRows, setBatch, appendBatch, dropCandidate, restoreCandidate, dropBanned, restoreBanned, setLayoutColumns, setWidth, resetColumnWidths, colgroupMarkup, getLayoutState, setDashboardOrder, resetLayoutAll, applyDashboardOrder, flipReorder };
 // ── test seam (harmless in a browser) ───────────────────────────────────────────────────────────────────────────────────
 // The SSE wiring runs once at module init and `es` is a const binding, so a Node harness that imports this file twice gets
 // the cached instance — its EventSource belongs to the first DOM shim — and cannot reach the second one's handlers. This
