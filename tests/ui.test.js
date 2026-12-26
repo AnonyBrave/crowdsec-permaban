@@ -410,3 +410,14 @@ test('Ui_DragAffordancesAreStyled', () => {
   assert.ok(/\.dragging\.snap\b/.test(css), 'no .dragging.snap settle transition');
   assert.ok(css.includes('prefers-reduced-motion'), 'animations must honour reduced motion');
 });
+
+test('Ui_CardDragLiftsAndFollowsCursor', () => {
+  const wire = new RegExp('function wireCardDrag\\([\\s\\S]*?\\n\\}').exec(appjs)[0];
+  assert.ok(wire.includes("classList.add('dragging')"), 'the dragged card must get the lift class');
+  assert.ok(/translate\(/.test(wire) && wire.includes('e.clientX - p0.x'), 'the card must track the cursor');
+  assert.ok(wire.includes("closest('a, button')"), 'a press on a card link/button must stay a click');
+  assert.ok(wire.includes('setPointerCapture'), 'the drag must survive leaving the container');
+  assert.ok(appjs.includes('function endDragVisual('), 'the lift cleanup helper must exist');
+  assert.ok(wire.indexOf('endDragVisual(dragged)') > wire.indexOf('const dragged = card'), 'cleanup must run after the card is captured');
+  assert.ok(/pointercancel[\s\S]*endDragVisual|endDragVisual[\s\S]*pointercancel/.test(wire), 'pointercancel must clean the lift state');
+});

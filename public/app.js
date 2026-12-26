@@ -320,6 +320,12 @@ function resetLayoutAll() {
   applyDashboardOrder();
 }
 
+function endDragVisual(el) {
+  el.classList.remove('dragging', 'snap');
+  el.style.transform = '';
+  document.body.style.userSelect = '';
+}
+
 // Card drag-reorder: press a card, move past 4px, drop between siblings by their horizontal midpoints.
 // A press that lands on a link or button inside a card never starts a drag (the raw-history download stays
 // clickable), and the sparkline card carries no data-card, so it is neither dragged nor dropped.
@@ -327,7 +333,7 @@ function wireCardDrag(sel) {
   if (typeof document.querySelector !== 'function') return;   // offline shim: no real nodes to drag
   const host = document.querySelector(sel);
   if (!host) return;
-  let card = null, startX = 0, moved = false;
+  let card = null, startX = 0, moved = false, p0 = null;
   host.addEventListener('pointerdown', (e) => {
     const el = e.target && e.target.closest ? e.target.closest('[data-card]') : null;
     if (!el || el.parentNode !== host) return;
@@ -340,14 +346,17 @@ function wireCardDrag(sel) {
     if (!moved) {
       if (Math.abs(e.clientX - startX) < 4) return;   // under the threshold: still a click, not a drag
       moved = true;
+      p0 = { x: e.clientX, y: e.clientY };
+      card.classList.add('dragging');
       document.body.style.userSelect = 'none';
     }
+    card.style.transform = `translate(${e.clientX - p0.x}px, ${e.clientY - p0.y}px)`;
   });
   host.addEventListener('pointerup', (e) => {
     if (!card) return;
     const dragged = card, wasMoved = moved;
     card = null;
-    document.body.style.userSelect = '';
+    endDragVisual(dragged);
     if (!wasMoved) return;
     // Drop index from the siblings' midpoints: the dragged card lands before the first midpoint past the pointer.
     const sibs = [...host.querySelectorAll('[data-card]')];
@@ -362,7 +371,7 @@ function wireCardDrag(sel) {
     else keys.push(dragged.dataset.card);
     setDashboardOrder(sel === '.kpis.wide' ? 'kpis' : 'charts', keys);
   });
-  host.addEventListener('pointercancel', () => { card = null; document.body.style.userSelect = ''; });
+  host.addEventListener('pointercancel', () => { if (card) endDragVisual(card); card = null; });
 }
 
 // ── state + stream ───────────────────────────────────────────────────
